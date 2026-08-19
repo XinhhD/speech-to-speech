@@ -261,10 +261,16 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         chat: Chat,
         instructions: Optional[str],
         wants_audio: bool = True,
+        tools_enabled: bool = False,
     ) -> None:
         if instructions:
-            builder = build_voice_system_prompt if wants_audio else build_text_system_prompt
-            full_instructions = builder(instructions)
+            if wants_audio:
+                full_instructions = build_voice_system_prompt(
+                    instructions,
+                    tools_enabled=tools_enabled,
+                )
+            else:
+                full_instructions = build_text_system_prompt(instructions)
             chat.add_item(make_system_message(full_instructions))
 
     # ── output helpers ──────────────────────────────────────────────────────--
@@ -551,12 +557,17 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         instructions = (
             response.instructions if response and response.instructions else runtime_config.session.instructions
         ) or ""
-        req_tools = response.tools if response and response.tools else runtime_config.session.tools
+        req_tools = response.tools if response and response.tools is not None else runtime_config.session.tools
         req_tool_choice = (
             response.tool_choice if response and response.tool_choice else runtime_config.session.tool_choice
         )
         wants_audio = response_wants_audio(response)
-        self._apply_config(active_chat, instructions, wants_audio)
+        self._apply_config(
+            active_chat,
+            instructions,
+            wants_audio,
+            tools_enabled=bool(req_tools and req_tool_choice != "none"),
+        )
         language_code, lang_name = resolve_auto_language(language_code)
         if lang_name and self.enable_lang_prompt:
             active_chat.add_item(make_user_message(f"Please reply to my message in {lang_name}."))

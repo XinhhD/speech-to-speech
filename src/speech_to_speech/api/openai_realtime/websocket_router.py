@@ -391,13 +391,19 @@ async def _dispatch_client_event(
             await transport.send_events([result])
 
     elif isinstance(event, ResponseCancelEvent):
-        was_active = service._state(session_id).in_response
-        if was_active:
+        state = service._state(session_id)
+        targets_active = state.in_response and (not event.response_id or event.response_id == state.current_response_id)
+        # A scoped late cancel must never flush/cancel a newer response. An
+        # unscoped cancel still clears buffered playout after response.done,
+        # which is the existing barge-in contract.
+        if event.response_id and not targets_active:
+            return
+        if targets_active:
             unit.cancel_scope.cancel()
         _flush_queue(unit.output_queue, preserve=_keep_audio_sentinel)
         _flush_queue(unit.text_output_queue, preserve=_keep_user_text_event)
         transport.discard_pending_audio()
-        events = service.handle_response_cancel(session_id)
+        events = service.handle_response_cancel(session_id, event)
         if events:
             await transport.send_events(events)
         unit.response_playing.clear()

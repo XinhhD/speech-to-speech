@@ -274,6 +274,34 @@ class TestClientEventDispatch:
                 time.sleep(0.1)
                 assert not cancel_scope.discarding
 
+    def test_scoped_stale_cancel_does_not_cancel_the_current_response(
+        self,
+        setup,
+    ):
+        app, service, _, _, _, _, _, response_playing, cancel_scope = setup
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/realtime") as ws:
+                ws.receive_json()
+                conn_id = list(service._conns.keys())[0]
+                current_response_id, _ = service.response._ensure_response(
+                    conn_id,
+                )
+                response_playing.set()
+
+                ws.send_json(
+                    {
+                        "type": "response.cancel",
+                        "response_id": "resp_stale",
+                    }
+                )
+                time.sleep(0.1)
+
+                state = service._state(conn_id)
+                assert state.in_response
+                assert state.current_response_id == current_response_id
+                assert response_playing.is_set()
+                assert not cancel_scope.discarding
+
     def test_response_cancel_late_audio_is_discarded(self, setup):
         """Audio arriving after response.cancel is silently dropped (discard guard)."""
         app, service, _, output_queue, _, _, _, response_playing, cancel_scope = setup

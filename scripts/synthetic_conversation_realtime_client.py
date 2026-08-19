@@ -54,6 +54,7 @@ import sys
 import time
 import wave
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 import numpy as np
@@ -445,26 +446,40 @@ async def run_client(
 async def run_all(args: argparse.Namespace) -> None:
     log_dir = Path(args.log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
-    prompts_dir = log_dir / "prompts"
-    prompts_dir.mkdir(parents=True, exist_ok=True)
+    if args.prompt_wav:
+        prompt_path = Path(args.prompt_wav).expanduser().resolve()
+        if not prompt_path.is_file():
+            raise SystemExit(f"--prompt-wav does not exist or is not a file: {prompt_path}")
+        audio_files = [(args.prompt_text, prompt_path)]
+        logger.info(f"Using supplied prompt audio: {prompt_path}")
+    else:
+        prompts_dir = log_dir / "prompts"
+        prompts_dir.mkdir(parents=True, exist_ok=True)
 
-    logger.info(f"Synthesizing {len(PROMPTS)} prompts with `say` (cached in {prompts_dir})...")
-    audio_files: list[tuple[str, Path]] = []
-    for i, text in enumerate(PROMPTS):
-        wav_path = prompts_dir / f"prompt_{i:03d}.wav"
-        if not wav_path.exists():
-            synthesize_with_say(text, wav_path)
-        audio_files.append((text, wav_path))
+        logger.info(f"Synthesizing {len(PROMPTS)} prompts with `say` (cached in {prompts_dir})...")
+        audio_files = []
+        for i, text in enumerate(PROMPTS):
+            wav_path = prompts_dir / f"prompt_{i:03d}.wav"
+            if not wav_path.exists():
+                synthesize_with_say(text, wav_path)
+            audio_files.append((text, wav_path))
 
     ws_url = args.url or f"ws://{args.host}:{args.port}/v1/realtime"
     token = os.environ.get("HF_TOKEN")
-    if not token:
+    target_url = args.lb_url or ws_url
+    target_host = urlsplit(target_url).hostname
+    is_loopback = target_host in {"127.0.0.1", "::1", "localhost"}
+    if not token and not is_loopback:
         raise SystemExit(
-            "HF_TOKEN env var is not set. Export it before running this script "
-            "(e.g. `export HF_TOKEN=hf_...`)."
+            "HF_TOKEN env var is required for non-loopback targets. Export it before "
+            "running this script (e.g. `export HF_TOKEN=hf_...`)."
         )
-    extra_headers: list[tuple[str, str]] = [("Authorization", f"Bearer {token}")]
-    logger.info("Auth: Bearer token attached from HF_TOKEN env")
+    extra_headers: list[tuple[str, str]] = []
+    if token:
+        extra_headers.append(("Authorization", f"Bearer {token}"))
+        logger.info("Auth: Bearer token attached from HF_TOKEN env")
+    else:
+        logger.info("Auth: omitted for loopback target")
     if args.lb_url:
         target = f"LB {args.lb_url}"
     else:
@@ -556,6 +571,19 @@ def main() -> None:
         "--log-dir",
         default="/tmp/synthetic_conversation",
         help="Top-level directory for prompt cache and per-client logs.",
+    )
+    parser.add_argument(
+        "--prompt-wav",
+        default=None,
+        help=(
+            "Use one existing WAV/AIFF prompt for every turn instead of synthesizing the "
+            "built-in prompt set with macOS `say`."
+        ),
+    )
+    parser.add_argument(
+        "--prompt-text",
+        default="Supplied audio fixture",
+        help="Human-readable label recorded for --prompt-wav (default: supplied audio fixture).",
     )
     args = parser.parse_args()
     if args.clients < 1:

@@ -306,8 +306,12 @@ class RealtimeService:
     def handle_response_create(self, conn_id: str, event: ResponseCreateEvent) -> ServerEvent | None:
         return self.response.handle_response_create(conn_id, event)
 
-    def handle_response_cancel(self, conn_id: str) -> list[ServerEvent]:
-        return self.response.handle_response_cancel(conn_id)
+    def handle_response_cancel(
+        self,
+        conn_id: str,
+        event: ResponseCancelEvent | None = None,
+    ) -> list[ServerEvent]:
+        return self.response.handle_response_cancel(conn_id, event)
 
     def finish_response(
         self,
@@ -502,12 +506,21 @@ class RealtimeService:
 
     # ── Error ───────────────────────────────────
 
-    def make_error(self, message: str, _type: str) -> RealtimeErrorEvent:
+    def make_error(
+        self,
+        message: str,
+        _type: str,
+        related_event_id: str | None = None,
+    ) -> RealtimeErrorEvent:
         self.total_usage.record_error(_type)
-        return build_error_event(message, _type)
+        return build_error_event(message, _type, related_event_id)
 
 
-def build_error_event(message: str, error_type: str) -> RealtimeErrorEvent:
+def build_error_event(
+    message: str,
+    error_type: str,
+    related_event_id: str | None = None,
+) -> RealtimeErrorEvent:
     """Construct a RealtimeErrorEvent without touching any service-instance state.
 
     Used by the websocket route handler on pool rejection, where no unit's
@@ -515,6 +528,10 @@ def build_error_event(message: str, error_type: str) -> RealtimeErrorEvent:
     """
     return RealtimeErrorEvent(
         type="error",
-        error=RealtimeError(message=message, type=error_type),
+        error=RealtimeError(
+            message=message,
+            type=error_type,
+            event_id=related_event_id,
+        ),
         event_id=_generate_id("event"),
     )

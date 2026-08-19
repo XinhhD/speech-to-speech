@@ -266,16 +266,28 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
 
         function_tools = [FunctionTool(**t.model_dump()) for t in raw_tools if t.type == "function"]
 
-        build_system_prompt = build_voice_system_prompt if wants_audio else build_text_system_prompt
-
         if function_tools and tool_choice != "none":
             tool_section = build_tool_system_prompt(function_tools, text_only=not wants_audio)
-            full_instructions = build_system_prompt(instructions, tool_section=tool_section)
+            if wants_audio:
+                full_instructions = build_voice_system_prompt(
+                    instructions,
+                    tool_section=tool_section,
+                    tools_enabled=True,
+                )
+            else:
+                full_instructions = build_text_system_prompt(
+                    instructions,
+                    tool_section=tool_section,
+                )
             block_regex = build_block_regex()
             enter_code = ENTER_CODE
             end_code = END_CODE
         else:
-            full_instructions = build_system_prompt(instructions)
+            full_instructions = (
+                build_voice_system_prompt(instructions, tools_enabled=False)
+                if wants_audio
+                else build_text_system_prompt(instructions)
+            )
             block_regex = None
             enter_code = None
             end_code = None
@@ -526,7 +538,7 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
         instructions = (
             response.instructions if response and response.instructions else runtime_config.session.instructions
         )
-        tools = response.tools if response and response.tools else runtime_config.session.tools
+        tools = response.tools if response and response.tools is not None else runtime_config.session.tools
         tool_choice = response.tool_choice if response and response.tool_choice else runtime_config.session.tool_choice
         self._apply_instructions(
             active_chat,

@@ -7,6 +7,7 @@ from openai.types.realtime import (
     RealtimeResponse,
     ResponseAudioDoneEvent,
     ResponseAudioTranscriptDoneEvent,
+    ResponseCancelEvent,
     ResponseCreatedEvent,
     ResponseCreateEvent,
     ResponseDoneEvent,
@@ -146,11 +147,13 @@ class ResponseHandler(RealtimeBaseHandler):
                 return self.make_error(
                     message="Only string tool_choice values are supported for now (auto, required, none).",
                     _type="tool_choice_not_supported",
+                    related_event_id=event.event_id,
                 )
         if st.in_response:
             return self.make_error(
                 message="Cannot create response while another response is in progress.",
                 _type="conversation_already_has_active_response",
+                related_event_id=event.event_id,
             )
 
         out_of_band = is_out_of_band(event.response)
@@ -163,7 +166,11 @@ class ResponseHandler(RealtimeBaseHandler):
                 try:
                     self._service.conversation._append_item(conn_id, input_item)
                 except ChatItemError as exc:
-                    return self.make_error(message=str(exc), _type="invalid_input_item")
+                    return self.make_error(
+                        message=str(exc),
+                        _type="invalid_input_item",
+                        related_event_id=event.event_id,
+                    )
 
         st.in_response = True
         st.response_pending = False
@@ -194,8 +201,15 @@ class ResponseHandler(RealtimeBaseHandler):
             response=self._build_response(conn_id, "in_progress"),
         )
 
-    def handle_response_cancel(self, conn_id: str) -> list[ServerEvent]:
+    def handle_response_cancel(
+        self,
+        conn_id: str,
+        event: ResponseCancelEvent | None = None,
+    ) -> list[ServerEvent]:
         """Cancel the in-progress response and re-enable listening."""
+        target = event.response_id if event is not None else None
+        if target and target != self._state(conn_id).current_response_id:
+            return []
         events = self.finish_response(conn_id, status="cancelled", reason="client_cancelled")
         should_listen = self._should_listen(conn_id)
         if should_listen:

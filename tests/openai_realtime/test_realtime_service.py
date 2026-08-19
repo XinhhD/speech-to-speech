@@ -485,10 +485,15 @@ class TestHandleAudioCommit:
 
 class TestHandleResponseCreate:
     def test_response_create_ok(self, service, conn_id):
-        evt = ResponseCreateEvent(type="response.create")
+        evt = ResponseCreateEvent(
+            type="response.create",
+            event_id="client_create_1",
+            response={"metadata": {"s2s_client_create_id": "create_1"}},
+        )
         result = service.handle_response_create(conn_id, evt)
         assert isinstance(result, ResponseCreatedEvent)
         assert result.response.status == "in_progress"
+        assert result.response.metadata == {"s2s_client_create_id": "create_1"}
         st = service._state(conn_id)
         assert st.in_response is True
         assert st.current_response_id is not None
@@ -496,10 +501,14 @@ class TestHandleResponseCreate:
 
     def test_response_create_while_active(self, service, conn_id):
         service._state(conn_id).in_response = True
-        evt = ResponseCreateEvent(type="response.create")
+        evt = ResponseCreateEvent(
+            type="response.create",
+            event_id="client_create_rejected",
+        )
         err = service.handle_response_create(conn_id, evt)
         assert isinstance(err, RealtimeErrorEvent)
         assert err.error.type == "conversation_already_has_active_response"
+        assert err.error.event_id == "client_create_rejected"
 
     def test_response_create_stores_overrides(self, service, conn_id, runtime_config, text_prompt_queue):
         evt = ResponseCreateEvent(
@@ -700,6 +709,42 @@ class TestHandleResponseCancel:
     def test_cancel_no_active_response(self, service, conn_id):
         events = service.handle_response_cancel(conn_id)
         assert events == []
+
+    def test_cancel_mismatched_response_id_is_a_noop(
+        self,
+        service,
+        conn_id,
+        should_listen,
+    ):
+        should_listen.clear()
+        response_id, _ = service.response._ensure_response(conn_id)
+        events = service.handle_response_cancel(
+            conn_id,
+            ResponseCancelEvent(
+                type="response.cancel",
+                response_id="resp_stale",
+            ),
+        )
+        assert events == []
+        assert service._state(conn_id).in_response is True
+        assert service._state(conn_id).current_response_id == response_id
+        assert not should_listen.is_set()
+
+    def test_cancel_matching_response_id_closes_the_slot(
+        self,
+        service,
+        conn_id,
+    ):
+        response_id, _ = service.response._ensure_response(conn_id)
+        events = service.handle_response_cancel(
+            conn_id,
+            ResponseCancelEvent(
+                type="response.cancel",
+                response_id=response_id,
+            ),
+        )
+        assert events[-1].response.status == "cancelled"
+        assert service._state(conn_id).in_response is False
 
 
 # ===================================================================
@@ -1543,6 +1588,14 @@ class TestMakeError:
         assert err.error.message == "oops"
         assert err.error.type == "my_error"
         assert err.event_id.startswith("event_")
+
+    def test_make_error_correlates_the_triggering_client_event(self, service):
+        err = service.make_error(
+            "oops",
+            "my_error",
+            related_event_id="client_event_1",
+        )
+        assert err.error.event_id == "client_event_1"
 
 
 # ===================================================================

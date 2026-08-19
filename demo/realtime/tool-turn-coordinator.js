@@ -188,7 +188,6 @@ export class ToolTurnCoordinator {
         controller.abort();
         resolve({ kind: "timeout" });
       }, this._toolTimeoutMs);
-      timer?.unref?.();
     });
     const abort = new Promise((resolve) => {
       if (turn.controller.signal.aborted) {

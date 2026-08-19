@@ -36,6 +36,8 @@
  * @property {number} pendingTimeoutS
  * @property {string} [tier] Login tier from the session proxy ("anon"|"free"|"pro").
  * @property {boolean} [limited] Whether this session is metered (heartbeat needed).
+ * @property {boolean} [heartbeatRequired] Whether lifecycle heartbeats are
+ *   required even when the tier has no daily allowance cap.
  * @property {number} [heartbeatSec] Suggested heartbeat cadence in seconds.
  * @property {number} [remainingSec] Daily budget left after this grant (display).
  *
@@ -89,6 +91,11 @@ import {
   trimTrailingSlash,
 } from "./codec.js";
 import { OrbVisualiser, VIS_FFT_SIZE } from "./orb-visualizer.js";
+import {
+  buildResponseCreateEvent,
+  createResponseCorrelationNamespace,
+  RESPONSE_CREATE_METADATA_KEY,
+} from "../realtime/response-create.js";
 
 /** Build an Error carrying a `code` (and optional extra fields) so callers can
  *  branch on the failure kind: "limit" | "queue-full" | "queue-expired" | "aborted".
@@ -107,6 +114,7 @@ function _codedError(message, code, extra) {
 // as soon as a sub-field shape it doesn't know about appears.
 const OUTPUT_SAMPLE_RATE = 16000;
 const MIC_CHUNK_MS = 40;
+const RESPONSE_CREATE_ACK_TIMEOUT_MS = 10_000;
 
 export class S2sWsRealtimeClient extends EventTarget {
   /** @param {WsClientOptions} options */
@@ -168,6 +176,9 @@ export class S2sWsRealtimeClient extends EventTarget {
     /** @type {WsStatus} */
     this._status = "idle";
     this._aiSpeaking = false;
+    this._outputAudible = false;
+    /** @type {string} Most recently created unfinished response. */
+    this._activeResponseId = "";
     /** @type {Set<string>} response_ids that have actually played audio, so the
      * UI can tell a barge-in cut (keep it) from a never-heard speculative
      * response (drop it). */
@@ -191,9 +202,27 @@ export class S2sWsRealtimeClient extends EventTarget {
     // and replayed, one at a time, as each response.done frees the slot.
     this._openResponses = 0;
     this._createInFlight = false;
-    /** @type {{ image?: string }[]} Pending response.create payloads, one per
-     * queued requestResponse(). A payload may carry an image to send just
-     * before its create (so the frame travels with the create, not eagerly). */
+    this._createNamespace = createResponseCorrelationNamespace();
+    this._createSequence = 0;
+    this._createEventSequence = 0;
+    this._inFlightCreateId = "";
+    this._inFlightCreateEventId = "";
+    /** @type {Set<string>} */
+    this._discardedCreateIds = new Set();
+    /** @type {Set<string>} */
+    this._discardedResponseIds = new Set();
+    /** @type {Set<string>} */
+    this._interruptedResponseIds = new Set();
+    /** @type {Map<string, string>} */
+    this._discardedCreateEvents = new Map();
+    /** @type {number | ReturnType<typeof setTimeout>} */
+    this._createAckTimer = 0;
+    /** @type {import("../realtime/response-create.js").ResponseCreateOptions | null} */
+    this._inFlightCreateOptions = null;
+    /** @type {Array<{
+     *   options: import("../realtime/response-create.js").ResponseCreateOptions;
+     *   createId: string;
+     * }>} Pending response.create operations, one per requestResponse(). */
     this._createQueue = [];
     /** @type {Promise<void> | null} */
     this._readyPromise = null;
@@ -226,6 +255,29 @@ export class S2sWsRealtimeClient extends EventTarget {
     if (this._status === "ai-speaking") return;
     if (this._status === "closed" || this._status === "error") return;
     this._setStatus("ai-speaking");
+  }
+
+  /** @param {{ level: number; audible: boolean }} detail */
+  _onOutputLevel(detail) {
+    if (this._closed) return;
+    this._outputAudible = Boolean(detail.audible);
+    if (this._outputAudible) this._aiSpeaking = true;
+    else if (this._openResponses === 0) this._aiSpeaking = false;
+    this.dispatchEvent(new CustomEvent("output-level", { detail }));
+    if (
+      this._outputAudible &&
+      this._status !== "user-speaking" &&
+      this._status !== "closed" &&
+      this._status !== "error"
+    ) {
+      this._markAudible();
+    } else if (
+      !this._outputAudible &&
+      this._status === "ai-speaking" &&
+      this._openResponses === 0
+    ) {
+      this._setStatus("connected");
+    }
   }
 
   /**
@@ -526,7 +578,12 @@ export class S2sWsRealtimeClient extends EventTarget {
     this._outAnalyser = outAnalyser;
     this._playbackNode = playbackNode;
 
-    this._visualiser = new OrbVisualiser(micAnalyser, outAnalyser, () => this._aiSpeaking);
+    this._visualiser = new OrbVisualiser(
+      micAnalyser,
+      outAnalyser,
+      () => this._aiSpeaking,
+      (detail) => this._onOutputLevel(detail),
+    );
     this._visualiser.start();
   }
 
@@ -587,6 +644,7 @@ export class S2sWsRealtimeClient extends EventTarget {
    * @param {string | ArrayBuffer | Blob} raw
    */
   async _onWsMessage(raw) {
+    if (this._closed) return;
     let text;
     if (typeof raw === "string") {
       text = raw;
@@ -607,6 +665,22 @@ export class S2sWsRealtimeClient extends EventTarget {
 
     const type = event?.type;
     if (typeof type !== "string") return;
+    const eventResponseId =
+      typeof event.response_id === "string"
+        ? event.response_id
+        : typeof event.response?.id === "string"
+          ? event.response.id
+          : "";
+    if (
+      type !== "response.done" &&
+      eventResponseId &&
+      (
+        this._discardedResponseIds.has(eventResponseId) ||
+        this._interruptedResponseIds.has(eventResponseId)
+      )
+    ) {
+      return;
+    }
     // Opt-in event tracing for diagnosing turn/transcript issues. Enable with
     // `localStorage.setItem("s2s.debug", "1")` in the browser console.
     if (this._debug) {
@@ -632,30 +706,60 @@ export class S2sWsRealtimeClient extends EventTarget {
         // Acknowledged by server, nothing to do.
         break;
 
-      case "input_audio_buffer.speech_started":
+      case "input_audio_buffer.speech_started": {
         // User started speaking — stop any audio still playing OR queued, every
         // time. We clear unconditionally (not just when `_aiSpeaking`): after a
         // reply or a tool result the worklet's ring buffer can still be draining
         // even though we already flipped `_aiSpeaking` off, and that tail would
         // otherwise keep playing over the user's barge-in.
         this._playbackNode?.port.postMessage({ kind: "clear" });
+        this._createQueue.length = 0;
+        this._discardInFlightCreate();
+        const interruptedResponseId = this._activeResponseId;
+        if (interruptedResponseId) {
+          this._interruptedResponseIds.add(interruptedResponseId);
+        }
         this._aiSpeaking = false;
+        this.dispatchEvent(new CustomEvent("interruption", {
+          detail: { responseId: interruptedResponseId },
+        }));
         this._setStatus("user-speaking");
         break;
+      }
 
       case "input_audio_buffer.speech_stopped":
         if (this._status === "user-speaking") this._setStatus("processing");
         break;
 
-      case "response.created":
+      case "response.created": {
         // A response now owns the slot — count it and clear our create guard
-        // (this confirms either our create or a server-initiated one).
+        // only when the echoed private token confirms it is our create.
         this._openResponses++;
-        this._createInFlight = false;
+        const createId = String(
+          event.response?.metadata?.[RESPONSE_CREATE_METADATA_KEY] || "",
+        );
+        const responseId = event.response?.id ?? "";
+        if (createId && this._discardedCreateIds.delete(createId)) {
+          this._deleteDiscardedCreateEvent(createId);
+          if (responseId) this._discardedResponseIds.add(responseId);
+          this._send({
+            type: "response.cancel",
+            response_id: responseId,
+          });
+          break;
+        }
+        if (createId && createId === this._inFlightCreateId) {
+          this._releaseInFlightCreate();
+        }
+        this._activeResponseId = responseId;
+        this.dispatchEvent(new CustomEvent("response-started", {
+          detail: { responseId: this._activeResponseId, createId },
+        }));
         if (this._status === "connected" || this._status === "user-speaking") {
           this._setStatus("processing");
         }
         break;
+      }
 
       case "response.output_item.added":
         if (this._status === "connected" || this._status === "user-speaking") {
@@ -670,34 +774,47 @@ export class S2sWsRealtimeClient extends EventTarget {
         if (rid) this._audibleResponses.add(rid);
         if (!this._aiSpeaking) {
           this._aiSpeaking = true;
-          this._markAudible();
         }
         break;
       }
 
       case "response.content_part.added": {
-        const part = event.part;
-        if (part?.type === "audio" || part?.type === "output_audio") {
-          this._markAudible();
-        }
         break;
       }
 
       case "response.done": {
-        this._aiSpeaking = false;
         // This response freed the slot (completion OR cancellation both arrive
         // as response.done). Decrement and, if a create was waiting, replay it.
         this._openResponses = Math.max(0, this._openResponses - 1);
-        if (this._status === "ai-speaking" || this._status === "processing") {
-          this._setStatus("connected");
-        }
         // A response closes here for BOTH normal completion and cancellation
         // (the s2s server signals a speculative-turn interrupt as
         // `response.done` with status "cancelled" — there is no separate
         // `response.cancelled` event). Surface the id + status so the UI can
         // drop a cancelled response's transcript and commit a completed one.
-        const status = event.response?.status ?? "completed";
         const responseId = event.response?.id ?? "";
+        const interrupted = this._interruptedResponseIds.delete(responseId);
+        const status = interrupted
+          ? "cancelled"
+          : event.response?.status ?? "completed";
+        const discarded = this._discardedResponseIds.delete(responseId);
+        const finishingActive =
+          !discarded &&
+          (!this._activeResponseId || this._activeResponseId === responseId);
+        if (finishingActive) {
+          this._aiSpeaking = this._outputAudible;
+          if (this._activeResponseId === responseId) {
+            this._activeResponseId = "";
+          }
+          if (
+            this._openResponses === 0 &&
+            (
+              this._status === "processing" ||
+              (this._status === "ai-speaking" && !this._outputAudible)
+            )
+          ) {
+            this._setStatus("connected");
+          }
+        }
         // Did this response ever play audio? Distinguishes a barge-in cut (the
         // user heard part of it) from a speculative response that never played.
         const audible = responseId ? this._audibleResponses.has(responseId) : false;
@@ -713,9 +830,11 @@ export class S2sWsRealtimeClient extends EventTarget {
         // Response finished — clear both transcript accumulators for it.
         this._asstTranscriptByResp.delete(responseId);
         this._asstFullByResp.delete(responseId);
-        this.dispatchEvent(new CustomEvent("response-finished", {
-          detail: { responseId, status, audible, transcript },
-        }));
+        if (!discarded) {
+          this.dispatchEvent(new CustomEvent("response-finished", {
+            detail: { responseId, status, audible, transcript },
+          }));
+        }
         // The slot is free now — replay a queued create (e.g. a tool follow-up
         // that arrived while this response was still running).
         this._flushQueuedCreate();
@@ -726,9 +845,14 @@ export class S2sWsRealtimeClient extends EventTarget {
         const name = typeof event.name === "string" ? event.name : "";
         const args = typeof event.arguments === "string" ? event.arguments : "{}";
         const callId = typeof event.call_id === "string" ? event.call_id : "";
+        const responseId =
+          typeof event.response_id === "string"
+            ? event.response_id
+            : this._activeResponseId;
+        const itemId = typeof event.item_id === "string" ? event.item_id : "";
         if (name) {
           this.dispatchEvent(new CustomEvent("toolcall", {
-            detail: { name, arguments: args, callId },
+            detail: { name, arguments: args, callId, responseId, itemId },
           }));
         } else {
           // A nameless call can't be executed, so no function_call_output is
@@ -782,7 +906,6 @@ export class S2sWsRealtimeClient extends EventTarget {
         // deltas and push the running text to the UI. Every transcribe event we
         // receive reaches the conversation, so an interrupted reply already has
         // its partial text even if the `.done` never fires.
-        this._markAudible();
         const rid = typeof event.response_id === "string" ? event.response_id : "";
         const delta = typeof event.delta === "string" ? event.delta : "";
         if (delta) {
@@ -825,6 +948,20 @@ export class S2sWsRealtimeClient extends EventTarget {
       case "error": {
         const err = event.error;
         console.error("[ws] server error:", err);
+        const relatedEventId =
+          typeof err?.event_id === "string" ? err.event_id : "";
+        const discardedId = relatedEventId
+          ? this._discardedCreateEvents.get(relatedEventId)
+          : "";
+        if (discardedId) {
+          this._discardedCreateEvents.delete(relatedEventId);
+          this._discardedCreateIds.delete(discardedId);
+          break;
+        }
+        const matchesInFlight =
+          this._createInFlight &&
+          Boolean(relatedEventId) &&
+          relatedEventId === this._inFlightCreateEventId;
         // The "another response is already active" race: our optimistic create
         // collided with a still-running response. Don't surface it — clear the
         // in-flight guard and re-queue, so the create replays on the next
@@ -832,19 +969,37 @@ export class S2sWsRealtimeClient extends EventTarget {
         // again).
         if (err?.type === "conversation_already_has_active_response" ||
             err?.code === "conversation_already_has_active_response") {
-          if (this._createInFlight) {
-            this._createInFlight = false;
-            // Re-queue a BARE create: any image on the original payload was
-            // already sent before this (rejected) create, so don't resend it.
-            this._createQueue.push({});
+          if (
+            this._createInFlight &&
+            (!relatedEventId || matchesInFlight)
+          ) {
+            const retry = {
+              options: this._inFlightCreateOptions || {},
+              createId: this._inFlightCreateId,
+            };
+            this._releaseInFlightCreate();
+            // Preserve response-local instructions/tools, but the image was
+            // already added before the rejected create, so don't resend it.
+            this._createQueue.push(retry);
           }
           break;
+        }
+        const surfaced = new Error(err?.message ?? "Server error");
+        if (matchesInFlight) {
+          const createId = this._inFlightCreateId;
+          this._createQueue.length = 0;
+          this._releaseInFlightCreate();
+          this.dispatchEvent(
+            new CustomEvent("response-create-failed", {
+              detail: { error: surfaced, createId, eventId: relatedEventId },
+            }),
+          );
         }
         // Every other server error is non-fatal: surface it for logging but
         // NEVER tear the socket down. Only transport failures (close / failed
         // open) are fatal, and those come through their own paths.
         this.dispatchEvent(
-          new CustomEvent("server-error", { detail: { error: new Error(err?.message ?? "Server error") } }),
+          new CustomEvent("server-error", { detail: { error: surfaced } }),
         );
         break;
       }
@@ -971,19 +1126,24 @@ export class S2sWsRealtimeClient extends EventTarget {
    * replay it once the active response finishes, so we never trip the
    * backend's `conversation_already_has_active_response` guard.
    *
-   * @param {{ image?: string }} [opts] Optional `image` (a data URL) sent as a
+   * @param {import("../realtime/response-create.js").ResponseCreateOptions} [opts]
+   *   Optional `image` (a data URL) sent as a
    *   user `input_image` immediately before this response.create — so the frame
    *   travels with the create (and is deferred together with it if queued),
    *   rather than being added to the conversation eagerly. Used by the camera
    *   tool so the model sees the snapshot in the response it's about to speak.
+   * @returns {string} Private create correlation id, or empty if not sent.
    */
   requestResponse(opts = {}) {
+    const createId =
+      `s2s_${this._createNamespace}_create_${++this._createSequence}`;
+    const request = { options: opts, createId };
     if (this._responseActive()) {
-      this._createQueue.push(opts);
+      this._createQueue.push(request);
       if (this._debug) console.debug(`[ws] response.create queued (a response is active); pending=${this._createQueue.length}`);
-      return;
+      return createId;
     }
-    this._createResponseNow(opts);
+    return this._createResponseNow(request) ? createId : "";
   }
 
   /** True while a response occupies the single backend slot. */
@@ -991,14 +1151,103 @@ export class S2sWsRealtimeClient extends EventTarget {
     return this._openResponses > 0 || this._createInFlight;
   }
 
+  _clearCreateAckTimer() {
+    if (!this._createAckTimer) return;
+    clearTimeout(this._createAckTimer);
+    this._createAckTimer = 0;
+  }
+
+  /** @param {string} createId @param {string} eventId */
+  _rememberDiscardedCreate(createId, eventId) {
+    if (!createId) return;
+    this._discardedCreateIds.add(createId);
+    if (eventId) this._discardedCreateEvents.set(eventId, createId);
+    while (this._discardedCreateIds.size > 32) {
+      const oldest = this._discardedCreateIds.values().next().value;
+      this._discardedCreateIds.delete(oldest);
+      this._deleteDiscardedCreateEvent(oldest);
+    }
+  }
+
+  /** @param {string} createId */
+  _deleteDiscardedCreateEvent(createId) {
+    for (const [eventId, candidate] of this._discardedCreateEvents) {
+      if (candidate === createId) {
+        this._discardedCreateEvents.delete(eventId);
+        break;
+      }
+    }
+  }
+
+  _releaseInFlightCreate() {
+    this._clearCreateAckTimer();
+    this._createInFlight = false;
+    this._inFlightCreateId = "";
+    this._inFlightCreateEventId = "";
+    this._inFlightCreateOptions = null;
+  }
+
+  _discardInFlightCreate() {
+    if (!this._createInFlight) return;
+    this._rememberDiscardedCreate(
+      this._inFlightCreateId,
+      this._inFlightCreateEventId,
+    );
+    this._releaseInFlightCreate();
+  }
+
+  /** @param {string} createId */
+  _handleCreateAckTimeout(createId) {
+    if (!this._createInFlight || createId !== this._inFlightCreateId) return;
+    const eventId = this._inFlightCreateEventId;
+    this._rememberDiscardedCreate(createId, eventId);
+    this._createQueue.length = 0;
+    this._releaseInFlightCreate();
+    this.dispatchEvent(
+      new CustomEvent("response-create-failed", {
+        detail: {
+          error: new Error("Realtime response.create was not acknowledged."),
+          createId,
+          eventId,
+          reason: "timeout",
+        },
+      }),
+    );
+  }
+
+  /** @param {string} createId */
+  _armCreateAckTimer(createId) {
+    this._clearCreateAckTimer();
+    this._createAckTimer = setTimeout(
+      () => this._handleCreateAckTimeout(createId),
+      RESPONSE_CREATE_ACK_TIMEOUT_MS,
+    );
+    this._createAckTimer?.unref?.();
+  }
+
   /** Send a response.create immediately and arm the in-flight guard. Any image
    *  on the payload is added as user content right before the create.
-   *  @param {{ image?: string }} [opts] */
-  _createResponseNow(opts = {}) {
-    if (!this._ws || this._ws.readyState !== WebSocket.OPEN) return;
+   *  @param {{
+   *    options: import("../realtime/response-create.js").ResponseCreateOptions;
+   *    createId: string;
+   *  }} request */
+  _createResponseNow(request) {
+    if (!this._ws || this._ws.readyState !== WebSocket.OPEN) return false;
+    const opts = request.options || {};
     if (opts.image) this.sendUserImage(opts.image);
+    const correlation = {
+      createId: request.createId,
+      eventId:
+        `s2s_${this._createNamespace}_response_create_` +
+        `${++this._createEventSequence}`,
+    };
     this._createInFlight = true;
-    this._send({ type: "response.create" });
+    this._inFlightCreateId = correlation.createId;
+    this._inFlightCreateEventId = correlation.eventId;
+    this._inFlightCreateOptions = { ...opts, image: undefined };
+    this._send(buildResponseCreateEvent(opts, correlation));
+    this._armCreateAckTimer(correlation.createId);
+    return true;
   }
 
   /** Replay one queued response.create if the slot is now free. Called on every
@@ -1035,6 +1284,12 @@ export class S2sWsRealtimeClient extends EventTarget {
     // Abort a queue wait in progress: flag it and wake the poll sleep so
     // `_pollQueue` throws "aborted" and connect() unwinds cleanly.
     this._closed = true;
+    this._createQueue.length = 0;
+    this._releaseInFlightCreate();
+    this._discardedCreateIds.clear();
+    this._discardedResponseIds.clear();
+    this._interruptedResponseIds.clear();
+    this._discardedCreateEvents.clear();
     if (this._queueWake) {
       clearTimeout(this._queueTimer);
       const wake = this._queueWake;

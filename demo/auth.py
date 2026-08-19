@@ -29,6 +29,9 @@ OAUTH_LOGOUT_PATH = "/oauth/huggingface/logout"
 
 ANON_COOKIE = "s2s_anon"
 _COOKIE_MAX_AGE = 60 * 60 * 24 * 30  # 30 days
+TRUST_PROXY_HEADERS = os.environ.get("TRUST_PROXY_HEADERS", "").strip().lower() in {"1", "true", "yes", "on"} or bool(
+    os.environ.get("SPACE_ID")
+)
 
 
 # Members of these orgs get unlimited usage (like PRO) out of the box. The
@@ -46,8 +49,10 @@ def _unlimited_orgs() -> "set[str]":
     extra = {o.strip().lower() for o in raw.replace(",", " ").split() if o.strip()}
     return _DEFAULT_UNLIMITED_ORGS | extra
 
+
 try:
     from huggingface_hub import attach_huggingface_oauth, parse_huggingface_oauth
+
     _OAUTH_IMPORTABLE = True
 except Exception as exc:  # pragma: no cover - import guard
     logger.info("huggingface_hub OAuth unavailable (%s); sign-in disabled.", exc)
@@ -187,10 +192,9 @@ def user_view(request) -> dict:
 
 
 def _client_ip(request) -> str:
-    """Real client IP. On HF the app sits behind a proxy, so the user's address
-    is the first hop in X-Forwarded-For, not request.client.host."""
+    """Real client IP, trusting forwarding headers only behind a known proxy."""
     xff = request.headers.get("x-forwarded-for", "")
-    if xff:
+    if TRUST_PROXY_HEADERS and xff:
         return xff.split(",")[0].strip()
     return request.client.host if request.client else "unknown"
 
@@ -224,6 +228,10 @@ def set_anon_cookie(response, signed: str) -> None:
     # The Space runs inside an iframe on huggingface.co, so the cookie lives in a
     # cross-site context — it must be SameSite=None; Secure or the browser drops it.
     response.set_cookie(
-        ANON_COOKIE, signed,
-        max_age=_COOKIE_MAX_AGE, httponly=True, samesite="none", secure=True,
+        ANON_COOKIE,
+        signed,
+        max_age=_COOKIE_MAX_AGE,
+        httponly=True,
+        samesite="none",
+        secure=True,
     )

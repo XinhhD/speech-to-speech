@@ -43,6 +43,30 @@ jobs:
       - name: Pytest
         run: uv run pytest tests/ -x -q
 
+  demo-js:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: JavaScript syntax
+        run: |
+          node --check demo/main.js
+          node --check demo/ui/account.js
+          node --check demo/avatar/avatar-controller.js
+          node --check demo/avatar/performance-cue.js
+          node --check demo/avatar/performance-driver.js
+          node --check demo/avatar/performance-tool.js
+          node --check demo/avatar/portrait-rig.js
+          node --check demo/realtime/provider-policy.js
+          node --check demo/realtime/response-create.js
+          node --check demo/realtime/tool-turn-coordinator.js
+          node --check demo/rtc/s2s-rtc-client.js
+          node --check demo/ws/s2s-ws-client.js
+      - name: Demo unit tests
+        run: find demo -name '*.test.js' -print0 | xargs -0 node --test
+
   package:
     runs-on: ubuntu-latest
     steps:

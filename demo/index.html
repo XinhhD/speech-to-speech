@@ -1,16 +1,16 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>Minimal Conversation · S2S backend</title>
+    <title>阿梨 · 实时陪伴通话</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="style.css?v=20260815-face-rig5" />
   </head>
   <!--
     `booting` disables transitions/animations until the first paint commits.
@@ -22,6 +22,22 @@
     <div id="app">
       <header class="topbar">
         <div class="brand">
+          <div class="companion-ident" aria-label="当前陪伴者">
+            <img
+              id="companion-thumb"
+              class="companion-thumb"
+              src="assets/avatar/ali-natural.jpg"
+              alt=""
+            />
+            <div>
+              <strong id="companion-name">阿梨</strong>
+              <p>
+                <span class="presence-dot" aria-hidden="true"></span>
+                <span id="companion-status">等你来电</span>
+                <span id="call-duration" hidden>00:00</span>
+              </p>
+            </div>
+          </div>
           <div class="ident">
             <div class="ident-head">
               <a class="ident-title" href="https://github.com/huggingface/speech-to-speech" target="_blank" rel="noopener">Hugging Face Realtime</a>
@@ -54,23 +70,85 @@
           <!-- HF login chip / sign-in pill. Populated by ui/account.js; only
                shown when the deploy runs behind a load balancer with OAuth. -->
           <div id="account" class="account" hidden></div>
-          <button id="about-btn-m" class="icon-btn about-btn-mobile" title="About this space" aria-label="About this space">
+          <button id="about-btn-m" class="icon-btn about-btn-mobile" title="关于" aria-label="关于">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
           </button>
-          <button id="tools-btn" class="icon-btn" title="Tools" aria-label="Tools">
+          <button id="tools-btn" class="icon-btn" title="通话工具" aria-label="通话工具">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
           </button>
-          <button id="chat-btn" class="icon-btn" title="Conversation history" aria-label="Conversation history">
+          <button id="chat-btn" class="icon-btn" title="对话记录" aria-label="对话记录">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
             <span id="chat-badge" class="chat-badge" aria-hidden="true"></span>
           </button>
-          <button id="settings-btn" class="icon-btn" title="Settings" aria-label="Settings">
+          <button id="settings-btn" class="icon-btn" title="设置" aria-label="设置">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c0 .66.39 1.25 1 1.51H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           </button>
         </div>
       </header>
 
       <main class="stage">
+        <div
+          id="avatar-scene"
+          class="avatar-scene style-realistic"
+          data-expression="natural"
+          role="img"
+          aria-label="阿梨的虚拟形象"
+        >
+          <img
+            class="avatar-layer"
+            data-expression="natural"
+            src="assets/avatar/ali-natural.jpg"
+            alt=""
+            aria-hidden="true"
+            fetchpriority="high"
+          />
+          <img
+            class="avatar-layer"
+            data-expression="speaking"
+            src="assets/avatar/ali-speaking.jpg"
+            alt=""
+            aria-hidden="true"
+          />
+          <img
+            class="avatar-layer"
+            data-expression="happy"
+            src="assets/avatar/ali-happy.jpg"
+            alt=""
+            aria-hidden="true"
+          />
+          <img
+            class="avatar-layer"
+            data-expression="caring"
+            src="assets/avatar/ali-caring.jpg"
+            alt=""
+            aria-hidden="true"
+          />
+          <img id="avatar-custom" class="avatar-layer avatar-custom" alt="" hidden />
+          <canvas
+            id="avatar-custom-rig"
+            class="avatar-custom-rig"
+            aria-hidden="true"
+            hidden
+          ></canvas>
+          <span class="avatar-light" aria-hidden="true"></span>
+          <span class="avatar-vignette" aria-hidden="true"></span>
+        </div>
+
+        <div class="avatar-dialogue" aria-live="polite">
+          <p id="avatar-subtitle" class="avatar-subtitle">晚上好，我在这里。想聊聊今天吗？</p>
+          <div class="voice-wave" aria-hidden="true">
+            <span style="--wave-index: 0"></span>
+            <span style="--wave-index: 1"></span>
+            <span style="--wave-index: 2"></span>
+            <span style="--wave-index: 3"></span>
+            <span style="--wave-index: 4"></span>
+          </div>
+          <p id="avatar-state-label" class="avatar-state-label">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h2m2-5v10m4-13v16m4-12v8m4-5v2"/></svg>
+            <span>自然 · 等待通话</span>
+          </p>
+        </div>
+
         <div class="orb-wrap">
           <div id="mic-gate" class="mic-gate">
             <svg id="mic-gate-arc" class="mic-gate-arc" viewBox="0 0 100 100" aria-hidden="true">
@@ -79,9 +157,10 @@
               <path id="mga-hit" class="mga-hit" fill="none" />
               <circle id="mga-handle" class="mga-handle" r="3" />
             </svg>
-            <button id="mic-btn" class="side-btn" type="button" aria-label="Mute" title="Mute" aria-hidden="true">
+            <button id="mic-btn" class="side-btn call-control" type="button" aria-label="静音" title="静音" aria-hidden="true">
               <svg class="mic-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
               <svg class="mic-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="2" y1="2" x2="22" y2="22"/><path d="M9 5a3 3 0 0 1 6 0v4"/><path d="M9 10v1a3 3 0 0 0 5.1 2.1"/><path d="M19 10a7 7 0 0 1-1.24 3.97"/><path d="M5 10a7 7 0 0 0 11 5.67"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+              <span>静音</span>
             </button>
           </div>
 
@@ -89,7 +168,7 @@
             id="main-circle"
             class="circle state-idle"
             type="button"
-            aria-label="Start voice conversation"
+            aria-label="开始语音通话"
           >
             <span class="circle-glow" aria-hidden="true"></span>
             <span class="circle-ring" aria-hidden="true"></span>
@@ -123,33 +202,222 @@
                 </svg>
               </span>
             </span>
+            <span class="start-call-label">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.6 10.8a15.5 15.5 0 0 0 6.6 6.6l2.2-2.2c.3-.3.7-.4 1.1-.3 1.2.4 2.5.6 3.8.6.6 0 1 .4 1 1V20c0 .6-.4 1-1 1C10.8 21 3 13.2 3 3.7c0-.6.4-1 1-1h3.5c.6 0 1 .4 1 1 0 1.3.2 2.6.6 3.8.1.4 0 .8-.3 1.1l-2.2 2.2Z"/></svg>
+              <span>开始通话</span>
+            </span>
           </button>
 
-          <button id="stop-btn" class="side-btn" type="button" aria-label="End" title="End" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+          <button id="stop-btn" class="side-btn call-control end-call" type="button" aria-label="结束通话" title="结束通话" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.2 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.9.33 1.78.62 2.63a2 2 0 0 1-.45 2.11L8 9.73a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.85.29 1.73.5 2.63.62A2 2 0 0 1 22 16.92Z"/></svg>
+            <span>结束</span>
+          </button>
+
+          <button id="customize-btn" class="side-btn call-control" type="button" aria-label="定制形象" title="定制形象">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.5"/><path d="M5.5 20a6.5 6.5 0 0 1 13 0"/><path d="M19 5.5v4m-2-2h4"/></svg>
+            <span>定制形象</span>
           </button>
         </div>
 
-        <p id="circle-caption" class="circle-caption" role="status">Tap to start</p>
+        <p id="circle-caption" class="circle-caption" role="status">点击开始通话</p>
         <p id="circle-subcaption" class="circle-subcaption" hidden></p>
 
         <div id="queue-actions" class="queue-actions" hidden>
           <button id="join-queue-btn" class="join-queue-btn" type="button" hidden>
-            Join now
+            立即加入
           </button>
           <button id="leave-queue-btn" class="leave-queue-btn" type="button" hidden>
-            Leave queue
+            离开队列
           </button>
         </div>
       </main>
 
       <footer class="footer">
         <span>
-          Powered by
+          实时语音底座
           <a href="https://github.com/huggingface/speech-to-speech" target="_blank" rel="noopener">huggingface/speech-to-speech</a>
         </span>
       </footer>
     </div>
+
+    <button
+      id="avatar-drawer-backdrop"
+      class="avatar-drawer-backdrop"
+      type="button"
+      aria-label="关闭形象定制"
+      aria-hidden="true"
+      tabindex="-1"
+      hidden
+    ></button>
+    <aside
+      id="avatar-drawer"
+      class="avatar-drawer"
+      role="dialog"
+      aria-modal="true"
+      aria-hidden="true"
+      aria-labelledby="avatar-drawer-title"
+      inert
+    >
+      <header class="avatar-drawer-header">
+        <h2 id="avatar-drawer-title">定制阿梨</h2>
+        <button id="avatar-drawer-close" class="icon-btn" type="button" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+
+      <div class="avatar-tabs" role="tablist" aria-label="角色定制">
+        <button
+          id="avatar-tab-appearance"
+          type="button"
+          role="tab"
+          aria-controls="avatar-panel-appearance"
+          aria-selected="true"
+          data-avatar-tab="appearance"
+        >形象</button>
+        <button
+          id="avatar-tab-personality"
+          type="button"
+          role="tab"
+          aria-controls="avatar-panel-personality"
+          aria-selected="false"
+          data-avatar-tab="personality"
+        >性格</button>
+      </div>
+
+      <div class="avatar-drawer-scroll">
+        <section
+          id="avatar-panel-appearance"
+          role="tabpanel"
+          aria-labelledby="avatar-tab-appearance"
+          data-avatar-panel="appearance"
+        >
+          <label class="avatar-field">
+            <span>称呼</span>
+            <input id="avatar-name" type="text" value="阿梨" maxlength="16" autocomplete="off" />
+          </label>
+
+          <fieldset class="avatar-fieldset">
+            <legend>形象来源</legend>
+            <div class="avatar-choice-row two">
+              <button type="button" class="selected" data-avatar-source="default">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.5"/><path d="M5.5 20a6.5 6.5 0 0 1 13 0"/></svg>
+                默认形象
+              </button>
+              <button type="button" data-avatar-source="custom">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m-4 4 4-4 4 4M5 14v5h14v-5"/></svg>
+                上传照片
+              </button>
+            </div>
+            <label id="avatar-dropzone" class="avatar-dropzone" for="avatar-upload">
+              <input id="avatar-upload" type="file" accept="image/jpeg,image/png,image/webp,image/avif" />
+              <img id="avatar-upload-preview" alt="" hidden />
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m4 18 5-5 3 3 2-2 6 5"/></svg>
+              <strong>拖入一张清晰正面照</strong>
+              <small>支持 JPG、PNG、WebP、AVIF · 小于 2 MB · 仅保存在此设备</small>
+            </label>
+          </fieldset>
+
+          <fieldset class="avatar-fieldset">
+            <legend>画面风格</legend>
+            <div class="avatar-choice-row three">
+              <button type="button" class="selected" data-avatar-style="realistic">写实</button>
+              <button type="button" data-avatar-style="soft">柔和</button>
+              <button type="button" data-avatar-style="anime">动漫</button>
+            </div>
+          </fieldset>
+
+          <label class="avatar-field">
+            <span class="avatar-field-head">
+              动作幅度
+              <output id="avatar-motion-value">自然</output>
+            </span>
+            <input id="avatar-motion" type="range" min="0" max="100" value="46" />
+            <span class="avatar-range-labels"><small>安静</small><small>活泼</small></span>
+          </label>
+
+          <fieldset id="avatar-face-controls" class="avatar-fieldset avatar-face-controls" hidden>
+            <legend>面部定位</legend>
+            <p class="avatar-field-help">
+              调整虚线，让它贴合照片里的双眼和嘴巴。定位只保存在当前浏览器。
+            </p>
+            <label class="avatar-field avatar-range-field">
+              <span class="avatar-field-head">
+                左右位置
+                <output id="avatar-face-x-value">50%</output>
+              </span>
+              <input id="avatar-face-x" type="range" min="5" max="95" value="50" />
+            </label>
+            <label class="avatar-field avatar-range-field">
+              <span class="avatar-field-head">
+                眼睛高度
+                <output id="avatar-face-y-value">28%</output>
+              </span>
+              <input id="avatar-face-y" type="range" min="5" max="90" value="28" />
+            </label>
+            <label class="avatar-field avatar-range-field">
+              <span class="avatar-field-head">
+                面部大小
+                <output id="avatar-face-scale-value">100%</output>
+              </span>
+              <input id="avatar-face-scale" type="range" min="45" max="220" value="100" />
+            </label>
+          </fieldset>
+
+          <fieldset class="avatar-fieldset">
+            <legend>当前情绪</legend>
+            <div class="avatar-choice-row four">
+              <button type="button" class="selected" data-avatar-emotion="natural">自然</button>
+              <button type="button" data-avatar-emotion="speaking">温柔</button>
+              <button type="button" data-avatar-emotion="happy">开心</button>
+              <button type="button" data-avatar-emotion="caring">关心</button>
+            </div>
+          </fieldset>
+        </section>
+
+        <section
+          id="avatar-panel-personality"
+          role="tabpanel"
+          aria-labelledby="avatar-tab-personality"
+          data-avatar-panel="personality"
+          hidden
+        >
+          <label class="avatar-field">
+            <span>陪伴方式</span>
+            <select id="avatar-persona">
+              <option value="warm">温柔陪伴</option>
+              <option value="bright">元气开朗</option>
+              <option value="calm">知性克制</option>
+              <option value="playful">俏皮自然</option>
+            </select>
+            <small>决定语气和回应方式，不会改变你的语音供应商。</small>
+          </label>
+
+          <label class="avatar-field">
+            <span>回答长度</span>
+            <select id="avatar-response-length">
+              <option value="brief">简短一点</option>
+              <option value="natural" selected>自然对话</option>
+              <option value="deep">愿意深聊</option>
+            </select>
+          </label>
+
+          <label class="avatar-memory-row">
+            <span>
+              <strong>记住我们的偏好</strong>
+              <small>当前 MVP 仅保存在此浏览器；跨设备记忆需要后端数据库。</small>
+            </span>
+            <input id="avatar-memory" type="checkbox" />
+          </label>
+        </section>
+      </div>
+
+      <p id="avatar-error" class="avatar-error" role="alert" hidden></p>
+
+      <footer class="avatar-drawer-footer">
+        <button id="avatar-reset" class="btn" type="button">恢复默认</button>
+        <button id="avatar-save" class="btn primary" type="button">保存形象</button>
+      </footer>
+    </aside>
 
     <!-- Ephemeral chat bubbles anchored to the top-right -->
     <div id="bubble-stack" class="bubble-stack" aria-live="polite" aria-atomic="false"></div>
@@ -158,7 +426,7 @@
     <div id="cam-pip" class="cam-pip" aria-hidden="true">
       <video id="cam-video" class="cam-video" autoplay playsinline muted></video>
       <span class="cam-flash" aria-hidden="true"></span>
-      <span class="cam-label">camera</span>
+      <span class="cam-label">你的镜头</span>
     </div>
 
     <!-- Conversation history panel (overlay) -->
@@ -166,8 +434,8 @@
       <div id="chat-panel-backdrop" class="chat-panel-backdrop"></div>
       <div class="chat-panel-inner">
         <header class="chat-panel-header">
-          <h3>Conversation</h3>
-          <button id="chat-panel-close" class="icon-btn" aria-label="Close">
+          <h3>对话记录</h3>
+          <button id="chat-panel-close" class="icon-btn" aria-label="关闭">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </header>
@@ -178,31 +446,31 @@
     <dialog id="about-modal" class="modal about-modal">
       <div class="modal-content">
         <header class="modal-header">
-          <h2>About</h2>
-          <button id="about-close" class="icon-btn" aria-label="Close">
+          <h2>关于这个项目</h2>
+          <button id="about-close" class="icon-btn" aria-label="关闭">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </header>
 
         <!-- General intro to the speech-to-speech project -->
         <div class="about-intro">
-          <p>Speech-to-speech is Hugging Face's open framework for real-time voice agents. Rather than one end-to-end model, it chains four open models from the Hub (speech detection, transcription, a vision-language model, and synthesis), so any stage can be swapped or run locally. This demo wires that pipeline to hosted inference.</p>
-          <a class="about-repo" href="https://github.com/huggingface/speech-to-speech" target="_blank" rel="noopener">View the project on GitHub<svg class="ext" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a>
+          <p>这是一个基于 Hugging Face speech-to-speech 的实时虚拟陪伴通话 MVP。语音检测、转写、语言模型和语音合成都可以独立替换；形象、字幕与动作在浏览器里实时驱动。</p>
+          <a class="about-repo" href="https://github.com/huggingface/speech-to-speech" target="_blank" rel="noopener">查看上游项目<svg class="ext" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a>
         </div>
 
         <!-- The backend, shown as the path a turn actually travels -->
         <div class="about-pipeline">
-          <p class="pipeline-title">The pipeline</p>
+          <p class="pipeline-title">实时链路</p>
           <ol class="pipeline">
-            <li class="pipe-endpoint">You speak</li>
+            <li class="pipe-endpoint">你开口</li>
             <li class="pipe-stage">
               <span class="pipe-tag">VAD</span>
-              <span class="pipe-job">detects speech</span>
+              <span class="pipe-job">判断说话边界</span>
               <a class="pipe-model" href="https://github.com/snakers4/silero-vad" target="_blank" rel="noopener">silero-vad<svg class="ext" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a>
             </li>
             <li class="pipe-stage">
               <span class="pipe-tag">STT</span>
-              <span class="pipe-job">transcribes it</span>
+              <span class="pipe-job">实时转写</span>
               <a class="pipe-model" href="https://huggingface.co/nvidia/parakeet-tdt-1.1b" target="_blank" rel="noopener">nvidia/parakeet-tdt-1.1b<svg class="ext" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a>
             </li>
             <li class="pipe-stage">
@@ -212,10 +480,10 @@
             </li>
             <li class="pipe-stage">
               <span class="pipe-tag">TTS</span>
-              <span class="pipe-job">speaks it back</span>
+              <span class="pipe-job">合成语音</span>
               <a class="pipe-model" href="https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice" target="_blank" rel="noopener">Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice<svg class="ext" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a>
             </li>
-            <li class="pipe-endpoint">The orb replies</li>
+            <li class="pipe-endpoint">阿梨回应</li>
           </ol>
         </div>
       </div>
@@ -224,8 +492,8 @@
     <dialog id="settings-modal" class="modal">
       <form method="dialog" class="modal-content">
         <header class="modal-header">
-          <h2>Settings</h2>
-          <button class="icon-btn" value="close" aria-label="Close">
+          <h2>通话设置</h2>
+          <button class="icon-btn" value="close" aria-label="关闭">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </header>
@@ -233,11 +501,11 @@
         <div class="tab-panels">
           <section class="tab-panel active" role="tabpanel">
             <label class="field" id="conn-field">
-              <span id="conn-label">Speech-to-speech server URL</span>
+              <span id="conn-label">Speech-to-speech 服务地址</span>
               <input id="lb-url" type="text" autocomplete="off" spellcheck="false" placeholder="http://localhost:port" />
               <small id="conn-hint">
-                URL of your speech-to-speech server, e.g.
-                <code>http://localhost:8080</code> (the app adds <code>/v1/realtime</code>).
+                填写实时语音服务地址，例如 <code>http://localhost:8765</code>；
+                应用会自动补全 <code>/v1/realtime</code>。
               </small>
             </label>
 
@@ -246,21 +514,21 @@
                  WebRTC handshake goes through the server-side /api/calls
                  proxy, which only forwards to the pinned URL. -->
             <label class="field" id="transport-field" hidden>
-              <span>Transport</span>
+              <span>传输方式</span>
               <select id="transport">
                 <option value="ws" selected>WebSocket</option>
                 <option value="webrtc">WebRTC</option>
               </select>
               <small id="transport-hint">
-                How audio travels to the server. Applies on the next conversation.
+                WebRTC 适合浏览器实时通话；更改会在下一次通话生效。
               </small>
             </label>
 
-            <div class="field-row">
-              <label class="field">
-                <span>Voice</span>
-                <select id="voice">
-                  <option value="Aiden" selected>Aiden</option>
+            <div class="field" id="voice-field">
+              <span id="voice-label">声音</span>
+              <div class="voice-picker">
+                <select id="voice" aria-labelledby="voice-label">
+                  <option value="Aiden">Aiden</option>
                   <option value="Ryan">Ryan</option>
                   <option value="Dylan">Dylan</option>
                   <option value="Eric">Eric</option>
@@ -268,16 +536,25 @@
                   <option value="Serena">Serena</option>
                   <option value="Sohee">Sohee</option>
                   <option value="Uncle_Fu">Uncle_Fu</option>
-                  <option value="Vivian">Vivian</option>
+                  <option value="Vivian" selected>Vivian</option>
                 </select>
-              </label>
+                <button
+                  id="voice-preview"
+                  type="button"
+                  class="btn ghost voice-preview-btn"
+                  aria-pressed="false"
+                  hidden
+                >试听</button>
+              </div>
+              <small id="voice-description">更改声音会在下一次连接时生效。</small>
+              <audio id="voice-preview-audio" preload="none"></audio>
             </div>
 
             <!-- WS-only: the gate runs in the WebSocket capture worklet; the
                  WebRTC mic path sends the raw track, so this hides there. -->
             <div class="field" id="gate-field">
               <span class="field-head">
-                Noise gate
+                噪声门
                 <span id="gate-value" class="field-value">Off</span>
               </span>
               <div class="gate">
@@ -299,27 +576,26 @@
                 </div>
               </div>
               <small>
-                Mutes the mic below the handle so room noise isn't sent. Slide fully
-                left to turn it off; the bar shows your live input while in a call.
+                低于阈值的环境声不会发送。拖到最左侧可关闭；通话中会显示实时输入电平。
               </small>
             </div>
 
             <label class="field">
-              <span>Instructions</span>
-              <textarea id="instructions" rows="5" placeholder="You are a friendly voice assistant..."></textarea>
+              <span>额外指令</span>
+              <textarea id="instructions" rows="5" placeholder="补充她需要记住的交流方式或边界…"></textarea>
             </label>
 
             <div class="field">
               <button id="restart-conversation" type="button" class="btn primary wide" disabled>
-                Restart conversation with these settings
+                使用这些设置重新连接
               </button>
-              <small id="restart-hint">Connect first, then come back here to apply live changes.</small>
+              <small id="restart-hint">连接后可以在这里应用实时更改。</small>
             </div>
           </section>
         </div>
 
         <footer class="modal-footer">
-          <button id="settings-save" type="submit" class="btn primary" value="save">Save</button>
+          <button id="settings-save" type="submit" class="btn primary" value="save">保存</button>
         </footer>
       </form>
     </dialog>
@@ -327,19 +603,19 @@
     <dialog id="tools-modal" class="modal">
       <div class="modal-content">
         <header class="modal-header">
-          <h2>Tools</h2>
-          <button id="tools-close" class="icon-btn" aria-label="Close">
+          <h2>通话工具</h2>
+          <button id="tools-close" class="icon-btn" aria-label="关闭">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </header>
 
-        <p class="tools-intro">Let the assistant act during the conversation. Changes apply live.</p>
+        <p class="tools-intro">允许阿梨在通话中使用这些能力；更改会实时生效。</p>
 
         <div class="tool-list">
           <div class="tool-row" id="tool-web-row">
             <div class="tool-info">
-              <span class="tool-name">Web search</span>
-              <span class="tool-desc">Look things up on Google, via Serper.</span>
+              <span class="tool-name">联网搜索</span>
+              <span class="tool-desc">通过 Serper 查询最新信息。</span>
             </div>
             <label class="switch">
               <input id="tool-web" type="checkbox" />
@@ -347,22 +623,22 @@
             </label>
           </div>
           <label class="field tools-key">
-            <span>Search API key</span>
+            <span>搜索 API key</span>
             <input id="search-key" type="password" autocomplete="off" spellcheck="false" />
             <small id="tool-web-hint"></small>
           </label>
 
           <div class="tool-row tool-row-sep" id="tool-cam-row">
             <div class="tool-info">
-              <span class="tool-name">Camera</span>
-              <span class="tool-desc">Let the assistant see through your webcam.</span>
+              <span class="tool-name">摄像头</span>
+              <span class="tool-desc">在你明确开启后，让她看见你展示的画面。</span>
             </div>
             <label class="switch">
               <input id="tool-cam" type="checkbox" />
               <span class="switch-track" aria-hidden="true"></span>
             </label>
           </div>
-          <small id="tool-cam-hint" class="tool-hint">A live preview shows bottom-left while the camera is on.</small>
+          <small id="tool-cam-hint" class="tool-hint">开启后，左下角会显示本地预览。</small>
         </div>
       </div>
     </dialog>
@@ -385,6 +661,6 @@
       </div>
     </dialog>
 
-    <script type="module" src="main.js"></script>
+    <script type="module" src="main.js?v=20260815-face-rig5"></script>
   </body>
 </html>

@@ -10,8 +10,8 @@
  *
  * The two client classes expose the same events and methods, so everything
  * below except the constructor pick is transport-agnostic. WebRTC is offered
- * only in env-pinned direct mode (the /api/calls proxy forwards exclusively
- * to SPEECH_TO_SPEECH_URL); LB mode and user-typed URLs stay on WebSocket.
+ * for an env-pinned self-hosted URL or forced by a managed Realtime provider;
+ * LB mode and user-typed self-hosted URLs stay on WebSocket.
  *
  * @typedef {"idle" | "connecting" | "queued" | "your-turn" | "listening" | "user-speaking" | "processing" | "ai-speaking" | "error"} AppState
  * @typedef {S2sWsRealtimeClient | S2sRtcRealtimeClient} RealtimeClient
@@ -22,11 +22,33 @@ import { S2sRtcRealtimeClient } from "./rtc/s2s-rtc-client.js";
 import { $, truncateError, DEBUG } from "./ui/dom.js";
 import { ChatView } from "./ui/chat.js";
 import { Account } from "./ui/account.js";
+import { AvatarController } from "./avatar/avatar-controller.js?v=20260815-face-rig5";
+import {
+  AVATAR_PERFORMANCE_TOOL,
+  AVATAR_PERFORMANCE_TOOL_NAME,
+  PERFORMANCE_TOOL_INSTRUCTIONS,
+} from "./avatar/performance-cue.js";
+import { executeAvatarPerformanceTool } from "./avatar/performance-tool.js";
+import {
+  CLIPROXYAPI_PROVIDER,
+  CODEX_APP_SERVER_PROVIDER,
+  FRAMELESS_V3_PROTOCOL,
+  OPENAI_PROVIDER,
+  buildProviderPolicy,
+  isManagedRealtimeProvider,
+} from "./realtime/provider-policy.js";
+import { ToolTurnCoordinator } from "./realtime/tool-turn-coordinator.js";
 
-const DEFAULT_VOICE = "Aiden";
+const DEFAULT_VOICE = "Vivian";
 const DEFAULT_INSTRUCTIONS =
-  "You are a friendly voice assistant. " +
-  "Keep replies short, warm, and spoken. Avoid long monologues.";
+  "Keep replies natural, warm, and easy to understand when spoken aloud. " +
+  "Avoid markdown, lists, and long monologues unless the user explicitly asks for them.";
+const URL_PARAMS = new URLSearchParams(window.location.search);
+const PREVIEW_MODE = URL_PARAMS.get("preview") === "1";
+const PREVIEW_CUSTOM_AVATAR =
+  PREVIEW_MODE && URL_PARAMS.get("previewAvatar") === "custom";
+const PREVIEW_PERFORMANCE_CUE =
+  PREVIEW_MODE && URL_PARAMS.get("previewCue") !== "0";
 
 // Appended to the user's instructions whenever at least one tool is enabled.
 // Stops the model from announcing capabilities ("Yes, I can search") and then
@@ -42,6 +64,9 @@ const STORAGE_KEYS = {
   // (in LB mode the browser never learns the LB address — it POSTs /api/session).
   directUrl: "s2s.ws.directUrl",
   voice: "s2s.ws.voice",
+  openaiVoice: "s2s.openai.voice",
+  cliproxyVoice: "s2s.cliproxyapi.voice",
+  codexVoice: "s2s.codex-app-server.voice",
   instructions: "s2s.ws.instructions",
   tools: "s2s.ws.tools",
   searchKey: "s2s.ws.searchKey",
@@ -50,6 +75,14 @@ const STORAGE_KEYS = {
   // between the transports rather than configuring the WS one.
   transport: "s2s.transport",
 };
+
+/** Keep provider-specific voice choices from leaking into another protocol. */
+function voiceStorageKey(provider) {
+  if (provider === CODEX_APP_SERVER_PROVIDER) return STORAGE_KEYS.codexVoice;
+  if (provider === CLIPROXYAPI_PROVIDER) return STORAGE_KEYS.cliproxyVoice;
+  if (provider === OPENAI_PROVIDER) return STORAGE_KEYS.openaiVoice;
+  return STORAGE_KEYS.voice;
+}
 
 // ── Noise gate ──────────────────────────────────────────────────────────────
 // The Settings cursor sets the gate's open threshold in dBFS. Its leftmost
@@ -143,7 +176,7 @@ function loadGateThreshold() {
 /** @param {ReturnType<typeof loadSettings>} s */
 function saveSettings(s) {
   localStorage.setItem(STORAGE_KEYS.directUrl, s.directUrl);
-  localStorage.setItem(STORAGE_KEYS.voice, s.voice);
+  localStorage.setItem(voiceStorageKey(realtimeProvider), s.voice);
   localStorage.setItem(STORAGE_KEYS.instructions, s.instructions);
   localStorage.setItem(STORAGE_KEYS.noiseGate, String(s.noiseGate));
   localStorage.setItem(STORAGE_KEYS.transport, s.transport);
@@ -153,16 +186,14 @@ function saveSettings(s) {
 function loadTools() {
   try {
     const raw = JSON.parse(localStorage.getItem(STORAGE_KEYS.tools) || "{}");
-    // Both tools default ON (web search still only activates when a key exists).
-    // We never call getUserMedia on page load — the camera only actually starts
-    // on a user gesture (conversation start), so a default-on flag doesn't
-    // silently resume the webcam; an explicit saved `false` is respected.
+    // Search can default on when a server key exists. Camera is deliberately
+    // opt-in: landing on the page must not request or resume webcam access.
     return {
       web_search: raw.web_search ?? true,
-      camera_snapshot: raw.camera_snapshot ?? true,
+      camera_snapshot: raw.camera_snapshot ?? false,
     };
   } catch {
-    return { web_search: true, camera_snapshot: true };
+    return { web_search: true, camera_snapshot: false };
   }
 }
 
@@ -172,15 +203,15 @@ function saveTools() {
 
 /** @type {Record<AppState, { caption: string; disabled: boolean }>} */
 const STATE_VIEWS = {
-  idle:            { caption: "Tap to start",  disabled: false },
-  connecting:      { caption: "Connecting",    disabled: true  },
-  queued:          { caption: "Finding you a spot…", disabled: true },
-  "your-turn":     { caption: "You're up! 🎉", disabled: true  },
+  idle:            { caption: "点击开始通话",  disabled: false },
+  connecting:      { caption: "正在连接",      disabled: true  },
+  queued:          { caption: "正在等待空闲线路…", disabled: true },
+  "your-turn":     { caption: "马上接通", disabled: true  },
   listening:       { caption: "",              disabled: false },
   "user-speaking": { caption: "",              disabled: false },
   processing:      { caption: "",              disabled: false },
   "ai-speaking":   { caption: "",              disabled: false },
-  error:           { caption: "Tap to retry",  disabled: false },
+  error:           { caption: "点击重试",       disabled: false },
 };
 
 /** @type {Record<AppState, string>} */
@@ -269,6 +300,12 @@ const transportHint = $("#transport-hint");
 const gateField = $("#gate-field");
 /** @type {HTMLSelectElement} */
 const inputVoice = $("#voice");
+/** @type {HTMLButtonElement} */
+const voicePreviewBtn = $("#voice-preview");
+/** @type {HTMLElement} */
+const voiceDescription = $("#voice-description");
+/** @type {HTMLAudioElement} */
+const voicePreviewAudio = $("#voice-preview-audio");
 /** @type {HTMLTextAreaElement} */
 const inputInstructions = $("#instructions");
 /** @type {HTMLInputElement} */
@@ -289,6 +326,7 @@ const restartBtn = $("#restart-conversation");
 /** @type {HTMLElement} */
 const restartHint = $("#restart-hint");
 const settingsForm = /** @type {HTMLFormElement} */ (settingsModal.querySelector("form"));
+const avatar = new AvatarController();
 
 /** @type {AppState} */
 let currentState = "idle";
@@ -314,6 +352,16 @@ let pinnedUrl = "";
 // Whether the deploy offers the WebRTC transport (/api/config `rtc`; true
 // exactly when the URL is env-pinned, since /api/calls only forwards there).
 let rtcAvailable = false;
+// Managed OpenAI mode never exposes an upstream URL or API key. It always uses
+// the same-origin SDP proxy and WebRTC.
+let realtimeProvider = "speech-to-speech";
+let realtimeProtocol = "openai-realtime";
+let realtimeReady = true;
+let realtimeStatus = "ready";
+let providerDefaultVoice = DEFAULT_VOICE;
+/** @type {{ value: string; label: string; description?: string; previewUrl?: string; presentation?: string }[]} */
+let providerVoiceOptions = [];
+let configLoaded = false;
 /** @type {RTCIceServer[]} STUN/TURN servers for the browser peer connection
  * (deploy-provided via RTC_ICE_SERVERS; empty -> host candidates only). */
 let iceServers = [];
@@ -337,26 +385,40 @@ function searchAvailable() {
   return serverSearchKey || !!userSearchKey;
 }
 
-/** Tool definitions for the currently-enabled (and usable) tools. */
-function activeToolDefs() {
+/** User-facing action tools that are currently enabled and usable. */
+function activeActionToolDefs() {
   const defs = [];
   if (toolsEnabled.web_search && searchAvailable()) defs.push(TOOL_DEFS.web_search);
   if (toolsEnabled.camera_snapshot) defs.push(TOOL_DEFS.camera_snapshot);
   return defs;
 }
 
-/** Instructions plus the hidden tool-use hint when any tool is active. */
+/** Session tools include the always-available, low-privilege performance cue. */
+function activeToolDefs() {
+  return [AVATAR_PERFORMANCE_TOOL, ...activeActionToolDefs()];
+}
+
+/** Persona plus separate action-tool and silent-performance instructions. */
 function effectiveInstructions() {
   const base = settings.instructions;
-  return activeToolDefs().length ? base + TOOL_USE_HINT : base;
+  const withActionHint =
+    activeActionToolDefs().length ? base + TOOL_USE_HINT : base;
+  return avatar.systemPrompt(
+    `${withActionHint}\n\n${PERFORMANCE_TOOL_INSTRUCTIONS}`,
+  );
+}
+
+/** Persona/safety prompt for a tool-free spoken continuation. */
+function spokenFollowupInstructions() {
+  return avatar.systemPrompt(settings.instructions);
 }
 
 /** Push the active tool set to a live session so toggles apply mid-call. */
 function pushToolsToSession() {
   if (!client || !LIVE_STATES.has(currentState)) return;
   client.setTools(activeToolDefs());
-  // The hidden tool-use hint depends on whether any tool is active, so refresh
-  // instructions alongside the tool set.
+  // The action hint depends on user-facing tool availability, so refresh the
+  // complete persona/performance prompt alongside the tool set.
   client.updateSession({ instructions: effectiveInstructions() });
 }
 
@@ -366,7 +428,7 @@ function pushToolsToSession() {
 const chat = new ChatView();
 
 // ── Account / limiter ─────────────────────────────────────────────────────
-// Login chip + daily-limit modal (inert unless the deploy is in LB mode). The
+// Login chip + daily-limit modal (inert unless the deploy is metered). The
 // server meters conversation time; the client just heartbeats a live session
 // and tears down when the server reports the budget is spent.
 const account = new Account();
@@ -383,6 +445,17 @@ let client = null;
 /** @type {MediaStream | null} */
 let micStream = null;
 let micMuted = false;
+const performanceCallIds = new Set();
+const toolTurns = new ToolTurnCoordinator({
+  isCurrentClient: (candidate) => candidate === client,
+  stagePerformanceCue: (cue, createId) =>
+    avatar.stagePerformanceCue(cue, createId),
+  defaultResponseOptions: () => ({
+    instructions: spokenFollowupInstructions(),
+    tools: [],
+    toolChoice: "none",
+  }),
+});
 
 /** @param {AppState} next */
 function setState(next) {
@@ -413,13 +486,14 @@ function setState(next) {
   // Warm reassurance under the terse position, only while waiting in line.
   if (next === "queued") {
     circleSubcaption.textContent =
-      "Sorry, we overhugged! 🤗 Every slot is busy, so we saved you a spot. Hang tight, you're moving up.";
+      "当前线路都在通话中，我们已经为你保留位置，请稍等一下。";
     circleSubcaption.hidden = false;
   } else {
     circleSubcaption.hidden = true;
   }
 
   updateRestartAvailability();
+  avatar.setState(next);
 }
 
 function updateRestartAvailability() {
@@ -430,8 +504,9 @@ function updateRestartAvailability() {
     currentState === "connecting" || currentState === "queued" || currentState === "your-turn";
   restartHint.hidden = false;
   restartHint.textContent = LIVE_STATES.has(currentState)
-    ? "Reconnects now with the settings above."
-    : "Starts a conversation with the settings above.";
+    ? "会立即使用以上设置重新连接。"
+    : "会使用以上设置开始一次新通话。";
+
 }
 
 /**
@@ -447,6 +522,7 @@ function setCaption(text, kind = "") {
 function openSettings() {
   syncConnectionUi();
   inputVoice.value = settings.voice;
+  syncVoicePreviewUi();
   inputInstructions.value = settings.instructions;
   syncGateUi();
   updateRestartAvailability();
@@ -520,6 +596,10 @@ function renderGateHandle() {
 function paintInputLevel(rms) {
   const db = rms > 0 ? 20 * Math.log10(rms) : GATE_OFF_DB;
   const f = dbToFraction(db);
+  document.documentElement.style.setProperty(
+    "--audio-level",
+    String(Math.min(1, Math.max(0, Number(rms) || 0) * 5).toFixed(3)),
+  );
   mgaFill.style.strokeDashoffset = String(100 * (1 - f));
   if (settingsModal.open) gateMeterFill.style.width = `${f * 100}%`;
   const enabled = settings.noiseGate > GATE_OFF_DB;
@@ -605,16 +685,16 @@ function syncToolsUi() {
   if (serverSearchKey) {
     // Key lives server-side: show it as configured, never expose it.
     searchKeyInput.value = "";
-    searchKeyInput.placeholder = "••••••••  · provided by the server";
+    searchKeyInput.placeholder = "••••••••  · 服务端已配置";
     searchKeyInput.disabled = true;
-    toolWebHint.textContent = "Ready. The search key is held server-side and never sent to your browser.";
+    toolWebHint.textContent = "已就绪。搜索密钥仅保存在服务端，不会发送到浏览器。";
   } else {
     searchKeyInput.disabled = false;
     searchKeyInput.value = userSearchKey;
-    searchKeyInput.placeholder = "Paste a Serper key to enable web search";
+    searchKeyInput.placeholder = "粘贴 Serper key 以启用搜索";
     toolWebHint.textContent = userSearchKey
-      ? "Using your key — stored in this browser only."
-      : "No server key configured. Add your own Serper key to enable web search.";
+      ? "正在使用你的密钥；它只保存在当前浏览器。"
+      : "服务端没有配置搜索密钥，也可以在这里添加自己的 Serper key。";
   }
 }
 
@@ -644,16 +724,16 @@ toolCamSwitch.addEventListener("change", async () => {
       toolCamSwitch.checked = false;
       const denied = err instanceof Error && (err.name === "NotAllowedError" || err.name === "SecurityError");
       toolCamHint.textContent = denied
-        ? "Camera blocked. Allow it from the camera icon in your browser's address bar — it switches on automatically."
-        : `Camera unavailable${err instanceof Error ? `: ${err.message}` : ""}`;
+        ? "摄像头权限被阻止。请在浏览器地址栏的摄像头图标中重新允许。"
+        : `摄像头不可用${err instanceof Error ? `：${err.message}` : ""}`;
       return;
     }
     toolsEnabled.camera_snapshot = true;
-    toolCamHint.textContent = "Camera on. The assistant can take a snapshot when it needs to see.";
+    toolCamHint.textContent = "摄像头已开启；阿梨只会在工具调用时截取当前画面。";
   } else {
     disableCamera();
     toolsEnabled.camera_snapshot = false;
-    toolCamHint.textContent = "Let the assistant see through your webcam.";
+    toolCamHint.textContent = "需要时可以明确开启，让阿梨看见你展示的画面。";
   }
   saveTools();
   pushToolsToSession();
@@ -676,8 +756,8 @@ searchKeyInput.addEventListener("input", () => {
     pushToolsToSession();
   }
   toolWebHint.textContent = userSearchKey
-    ? "Using your key — stored in this browser only."
-    : "No server key configured. Add your own Serper key to enable web search.";
+    ? "正在使用你的密钥；它只保存在当前浏览器。"
+    : "服务端没有配置搜索密钥，也可以在这里添加自己的 Serper key。";
 });
 
 // ── Camera ──────────────────────────────────────────────────────────────────
@@ -799,19 +879,54 @@ function flashPreview() {
 }
 
 // ── Tool executor ─────────────────────────────────────────────────────────
-// Runs the function the model called, returns the result, and asks for a
-// response so the model speaks it. Errors come back as the tool output too, so
-// the model can recover gracefully instead of the turn stalling.
+// Runs the function the model called and writes its output. Response scheduling
+// is owned by ToolTurnCoordinator so multiple calls from one model response
+// produce exactly one spoken continuation.
 
 /**
- * Run the function the model called, return its result to the backend, and ask
- * for a follow-up response. We also hand the result back to the caller so it
- * can be shown in the conversation once the tool has actually run.
- * @param {string} name @param {string} argsJson @param {string} callId
- * @returns {Promise<{ output: string, image?: string }>}
+ * @param {RealtimeClient} ownerClient
+ * @param {AbortSignal | undefined} signal
  */
-async function runTool(name, argsJson, callId) {
-  if (!client) return { output: "" };
+function toolContextCurrent(ownerClient, signal) {
+  return ownerClient === client && !signal?.aborted;
+}
+
+/**
+ * Run one tool against the exact client that emitted it. Late network results
+ * from an old call are discarded instead of being written into a new session.
+ *
+ * @param {RealtimeClient} ownerClient
+ * @param {string} name
+ * @param {string} argsJson
+ * @param {string} callId
+ * @param {{ signal?: AbortSignal }} [context]
+ * @returns {Promise<{
+ *   output?: string;
+ *   image?: string;
+ *   cue?: import("./avatar/performance-cue.js").AvatarPerformanceCue;
+ *   responseOptions?: import("./realtime/response-create.js").ResponseCreateOptions | null;
+ *   afterCommit?: () => void;
+ * }>}
+ */
+async function runTool(
+  ownerClient,
+  name,
+  argsJson,
+  callId,
+  context = {},
+) {
+  const signal = context.signal;
+  if (!toolContextCurrent(ownerClient, signal)) return { output: "" };
+
+  if (name === AVATAR_PERFORMANCE_TOOL_NAME) {
+    return executeAvatarPerformanceTool({
+      argsJson,
+      callId,
+      baseInstructions: spokenFollowupInstructions(),
+      seenCallIds: performanceCallIds,
+    });
+  }
+
   let args = /** @type {Record<string, unknown>} */ ({});
   try { args = JSON.parse(argsJson || "{}"); } catch { /* keep {} */ }
 
@@ -823,43 +938,39 @@ async function runTool(name, argsJson, callId) {
   try {
     if (name === "web_search") {
       const query = typeof args.query === "string" ? args.query : "";
-      result.output = await execWebSearch(query);
-      // Return the result and let the bare response.create (below) trigger the
-      // spoken answer.
-      client.sendToolOutput(callId, result.output);
+      result.output = await execWebSearch(query, signal);
+      if (!toolContextCurrent(ownerClient, signal)) return { output: "" };
     } else if (name === "camera_snapshot") {
       const dataUrl = captureSnapshot();
+      if (!toolContextCurrent(ownerClient, signal)) return { output: "" };
       if (dataUrl) {
         if (DEBUG) console.debug(`[tool] camera_snapshot captured frame (${dataUrl.length} chars), sending image + output`);
-        result = { output: "Snapshot captured from the webcam and attached as an image.", image: dataUrl };
-        // Return the tool output; the frame itself rides along with the
-        // response.create below (sent right before it), so the model sees the
-        // snapshot in the very response it's about to speak.
-        client.sendToolOutput(callId, result.output);
-        flashPreview();
+        result = {
+          output: "Snapshot captured from the webcam and attached as an image.",
+          image: dataUrl,
+          afterCommit: flashPreview,
+        };
       } else {
         console.warn("[tool] camera_snapshot: no frame — camera off or not ready");
         result.output = "The camera is not available right now.";
-        client.sendToolOutput(callId, result.output);
       }
     } else {
       result.output = `Unknown tool: ${name}`;
-      client.sendToolOutput(callId, result.output);
     }
   } catch (err) {
+    if (!toolContextCurrent(ownerClient, signal)) return { output: "" };
     const msg = err instanceof Error ? err.message : String(err);
     result.output = `Tool failed: ${msg}`;
-    client.sendToolOutput(callId, result.output);
   }
-  if (DEBUG) console.debug(`[tool] requesting model response after ${name}`);
-  // Camera: the captured frame rides with the response.create (sent just before
-  // it) so it's in context for the reply. Other tools: a bare create.
-  client.requestResponse(result.image ? { image: result.image } : undefined);
   return result;
 }
 
-/** @param {string} query @returns {Promise<string>} */
-async function execWebSearch(query) {
+/**
+ * @param {string} query
+ * @param {AbortSignal | undefined} signal
+ * @returns {Promise<string>}
+ */
+async function execWebSearch(query, signal) {
   if (!query) return "No query provided.";
   /** @type {Record<string, string>} */
   const body = { query };
@@ -870,6 +981,7 @@ async function execWebSearch(query) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    signal,
   });
   if (!res.ok) {
     let detail = String(res.status);
@@ -901,23 +1013,110 @@ async function fetchConfig() {
       allowDirect = json.allowDirect ?? !lbMode;
       // Deploy-pinned direct URL (overrides the LB server-side already).
       pinnedUrl = (json.s2sUrl || "").trim();
-      // WebRTC transport: offered only when the deploy pins the URL (the
-      // /api/calls proxy refuses to forward anywhere else).
+      // WebRTC transport: offered for a deploy-pinned self-hosted URL or
+      // required by a ready managed provider.
       rtcAvailable = !!json.rtc;
       iceServers = Array.isArray(json.iceServers) ? json.iceServers : [];
-      // The conversation-time limiter rides on the LB being present.
-      limiterOn = lbMode;
+      const provider = buildProviderPolicy(json, {
+        storedVoice:
+          localStorage.getItem(voiceStorageKey(json.realtimeProvider)) ||
+          settings.voice,
+        storedTransport: settings.transport,
+      });
+      realtimeProvider = provider.provider;
+      realtimeProtocol = provider.protocol;
+      realtimeReady = provider.ready;
+      realtimeStatus = provider.status;
+      providerDefaultVoice = provider.defaultVoice;
+      providerVoiceOptions = provider.voiceOptions;
+      settings.voice = provider.voice;
+      settings.transport = /** @type {"ws" | "webrtc"} */ (provider.transport);
+      syncVoiceOptions();
+      // Both the deployed LB path and managed paid-provider path are metered.
+      limiterOn = lbMode || realtimeProvider === OPENAI_PROVIDER;
     }
     // Non-OK response: leave the fail-open default (allowDirect = true).
   } catch {
     // Config endpoint unreachable (e.g. static hosting): keep direct entry.
   }
+  configLoaded = true;
   if (DEBUG) console.debug(`[ui] config: allowDirect=${allowDirect} lbMode=${lbMode}`);
   // Login chip + remaining-budget (no-op / hidden when the limiter is off).
   void account.refresh();
   syncToolsUi();
   syncConnectionUi();
+  const stateView = STATE_VIEWS[currentState];
+  circleBtn.disabled = stateView.disabled;
+  if (currentState === "idle" && circleCaption.textContent === "正在读取服务配置…") {
+    setCaption(stateView.caption);
+  }
 }
+
+function syncVoiceOptions() {
+  if (!providerVoiceOptions.length) return;
+  inputVoice.replaceChildren(
+    ...providerVoiceOptions.map(({ value, label }) => {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      return option;
+    }),
+  );
+  inputVoice.value = settings.voice;
+  syncVoicePreviewUi();
+}
+
+function selectedVoiceProfile() {
+  return providerVoiceOptions.find(({ value }) => value === inputVoice.value);
+}
+
+function stopVoicePreview() {
+  voicePreviewAudio.pause();
+  voicePreviewAudio.removeAttribute("src");
+  voicePreviewAudio.load();
+  voicePreviewBtn.textContent = "试听";
+  voicePreviewBtn.setAttribute("aria-pressed", "false");
+}
+
+function syncVoicePreviewUi() {
+  const profile = selectedVoiceProfile();
+  const hasPreview = !!profile?.previewUrl;
+  voicePreviewBtn.hidden = !hasPreview;
+  voicePreviewBtn.disabled = !hasPreview;
+  voiceDescription.textContent =
+    profile?.description || "更改声音会在下一次连接时生效。";
+}
+
+inputVoice.addEventListener("change", () => {
+  stopVoicePreview();
+  syncVoicePreviewUi();
+});
+
+voicePreviewBtn.addEventListener("click", async () => {
+  const profile = selectedVoiceProfile();
+  if (!profile?.previewUrl) return;
+  if (!voicePreviewAudio.paused) {
+    stopVoicePreview();
+    return;
+  }
+  voicePreviewAudio.src = profile.previewUrl;
+  voicePreviewBtn.textContent = "停止";
+  voicePreviewBtn.setAttribute("aria-pressed", "true");
+  try {
+    await voicePreviewAudio.play();
+  } catch (error) {
+    stopVoicePreview();
+    voiceDescription.textContent = "试听文件暂时无法播放，请刷新声音库。";
+    if (DEBUG) console.warn("[voice-preview] playback failed", error);
+  }
+});
+
+voicePreviewAudio.addEventListener("ended", stopVoicePreview);
+voicePreviewAudio.addEventListener("error", () => {
+  stopVoicePreview();
+  voiceDescription.textContent = "试听文件暂时无法播放，请刷新声音库。";
+});
+settingsModal.addEventListener("close", stopVoicePreview);
 
 /**
  * Resolve where to connect, per the deploy's mode:
@@ -933,7 +1132,7 @@ function connectionTarget() {
   }
   const directUrl = buildDirectWsUrl(pinnedUrl || settings.directUrl);
   if (!directUrl) {
-    throw new Error("Enter a speech-to-speech server URL in Settings.");
+    throw new Error("请先在设置里填写 speech-to-speech 服务地址。");
   }
   return { directUrl };
 }
@@ -986,12 +1185,17 @@ function createResumedAudioContext() {
  *  survives a visit to a deploy that can't offer it. */
 function readSettingsFromForm() {
   return {
-    directUrl: allowDirect && !pinnedUrl ? inputLbUrl.value.trim() : settings.directUrl,
-    voice: inputVoice.value || DEFAULT_VOICE,
+    directUrl:
+      !isManagedRealtimeProvider(realtimeProvider) && allowDirect && !pinnedUrl
+        ? inputLbUrl.value.trim()
+        : settings.directUrl,
+    voice: inputVoice.value || providerDefaultVoice,
     instructions: inputInstructions.value.trim() || DEFAULT_INSTRUCTIONS,
     noiseGate: readGateThreshold(),
     transport: /** @type {"ws" | "webrtc"} */ (
-      transportSelectable()
+      isManagedRealtimeProvider(realtimeProvider)
+        ? "webrtc"
+        : transportSelectable()
         ? (inputTransport.value === "webrtc" ? "webrtc" : "ws")
         : settings.transport
     ),
@@ -1009,11 +1213,13 @@ function readGateThreshold() {
  *  /api/calls proxy forwards exclusively to SPEECH_TO_SPEECH_URL, so without
  *  the pin there is nowhere safe to send a WebRTC offer. */
 function transportSelectable() {
+  if (isManagedRealtimeProvider(realtimeProvider)) return false;
   return allowDirect && !!pinnedUrl && rtcAvailable;
 }
 
 /** The transport the next conversation will actually use. */
 function effectiveTransport() {
+  if (isManagedRealtimeProvider(realtimeProvider)) return "webrtc";
   return transportSelectable() && settings.transport === "webrtc" ? "webrtc" : "ws";
 }
 
@@ -1021,6 +1227,15 @@ function effectiveTransport() {
  *  noise gate when WebRTC is picked (the gate lives in the WS capture
  *  worklet; the WebRTC mic path sends the raw track). */
 function syncTransportUi() {
+  if (isManagedRealtimeProvider(realtimeProvider)) {
+    transportField.hidden = false;
+    inputTransport.disabled = true;
+    inputTransport.value = "webrtc";
+    transportHint.classList.toggle("error", !realtimeReady);
+    transportHint.textContent = managedProviderHint();
+    gateField.hidden = true;
+    return;
+  }
   // Hidden in LB mode (nothing to choose); visible-but-locked in un-pinned
   // direct mode so the option is discoverable along with what unlocks it.
   transportField.hidden = !allowDirect;
@@ -1028,30 +1243,32 @@ function syncTransportUi() {
   inputTransport.disabled = !selectable;
   inputTransport.value = selectable && settings.transport === "webrtc" ? "webrtc" : "ws";
   transportHint.textContent = selectable
-    ? "How audio travels to the server. Applies on the next conversation."
-    : "WebRTC needs a server URL pinned by the deployment (SPEECH_TO_SPEECH_URL).";
+    ? "音频传输方式会在下一次通话生效。"
+    : "WebRTC 需要部署端固定 SPEECH_TO_SPEECH_URL。";
   gateField.hidden = effectiveTransport() === "webrtc";
 }
 
 /** Adapt the connection field to the mode learned from /api/config. */
 function syncConnectionUi() {
   syncTransportUi();
-  if (pinnedUrl) {
+  if (isManagedRealtimeProvider(realtimeProvider)) {
+    connField.hidden = true;
+  } else if (pinnedUrl) {
     // Deploy-pinned URL: show it, but locked — the deployment owns it.
     connField.hidden = false;
     inputLbUrl.value = pinnedUrl;
     inputLbUrl.readOnly = true;
     connHint.classList.remove("error");
-    connHint.textContent = "Speech-to-speech server URL pinned by this deployment.";
+    connHint.textContent = "当前部署已固定 speech-to-speech 服务地址。";
   } else if (allowDirect) {
     // Direct mode: the user sets their own s2s server URL.
     connField.hidden = false;
     inputLbUrl.value = settings.directUrl;
     inputLbUrl.readOnly = false;
-    inputLbUrl.placeholder = "http://localhost:port";
+    inputLbUrl.placeholder = "http://localhost:8765";
     connHint.classList.remove("error");
     connHint.textContent =
-      "URL of your speech-to-speech server, e.g. http://localhost:8080 (the app adds /v1/realtime).";
+      "填写 speech-to-speech 服务地址，例如 http://localhost:8765；应用会自动补全 /v1/realtime。";
   } else {
     // LB mode: the load balancer URL is deployment-owned — hide it entirely so
     // its address is never exposed in Settings.
@@ -1062,16 +1279,58 @@ function syncConnectionUi() {
 /** True when the user must supply a server URL before connecting (direct mode
  *  with nothing set). */
 function missingServerUrl() {
+  if (isManagedRealtimeProvider(realtimeProvider)) return !realtimeReady;
   return allowDirect && !pinnedUrl && !buildDirectWsUrl(settings.directUrl);
 }
 
 /** Open Settings and point the user at the empty server-URL field. */
 function promptServerUrl() {
+  if (isManagedRealtimeProvider(realtimeProvider)) {
+    if (!settingsModal.open) openSettings();
+    transportHint.textContent = managedProviderHint();
+    transportHint.classList.add("error");
+    setCaption(managedProviderHint(), "error");
+    return;
+  }
   if (settingsModal.open) syncConnectionUi();
   else openSettings();
-  connHint.textContent = "Set the speech-to-speech server URL to start.";
+  connHint.textContent = "请先设置 speech-to-speech 服务地址。";
   connHint.classList.add("error");
   inputLbUrl.focus();
+}
+
+function managedProviderHint() {
+  if (realtimeProvider === CODEX_APP_SERVER_PROVIDER) {
+    if (realtimeReady) {
+      return "Codex 本地 Voice 已就绪；登录凭据不会发送到浏览器。";
+    }
+    return "未找到可用的 Codex app-server；请确认 Codex 桌面端已安装并登录。";
+  }
+  if (realtimeProvider === CLIPROXYAPI_PROVIDER) {
+    if (realtimeReady) {
+      return "CLIProxyAPI/Codex Live 由服务端连接，本地代理密钥不会发送到浏览器。";
+    }
+    if (realtimeStatus === "missing_cliproxyapi_key") {
+      return "服务端尚未配置 CLIPROXYAPI_API_KEY。";
+    }
+    if (realtimeStatus === "experimental_live_disabled") {
+      return "Codex Live 需要官方桌面端的即时设备证明；请使用 CLIProxyAPI Responses 稳定栈。";
+    }
+    return "CLIProxyAPI/Codex Live 当前不可用，请检查本地代理与 Codex 登录。";
+  }
+  if (realtimeReady) {
+    return "OpenAI Realtime 由服务端安全连接，API Key 不会发送到浏览器。";
+  }
+  if (realtimeStatus === "missing_api_key") {
+    return "服务端尚未配置 OPENAI_API_KEY。";
+  }
+  if (realtimeStatus === "auth_unavailable") {
+    return "当前部署要求登录，但登录服务尚未配置。";
+  }
+  if (realtimeStatus === "usage_guard_unavailable") {
+    return "服务端尚未配置持久化额度保护和 USAGE_HASH_SECRET。";
+  }
+  return "OpenAI Realtime 当前不可用，请检查服务端配置。";
 }
 
 settingsForm.addEventListener("submit", (event) => {
@@ -1082,10 +1341,33 @@ settingsForm.addEventListener("submit", (event) => {
   saveSettings(settings);
 
   // Voice + instructions can apply to a live session without reconnecting; a
-  // changed connection URL only takes effect on the next restart.
+  // changed connection URL only takes effect on the next restart. OpenAI locks
+  // the voice after the first audio response, so changing it there is explicitly
+  // a next-call setting while instructions still update live.
   if (client && LIVE_STATES.has(currentState)) {
-    client.updateSession({ voice: settings.voice, instructions: effectiveInstructions() });
+    client.updateSession({
+      ...(
+        isManagedRealtimeProvider(realtimeProvider)
+          ? {}
+          : { voice: settings.voice }
+      ),
+      instructions: effectiveInstructions(),
+    });
   }
+});
+
+// Persona, reply length and the companion's name are managed by the avatar
+// drawer. Apply conversational changes immediately when a call is already live;
+// visual-only settings are harmlessly included in the regenerated prompt.
+document.addEventListener("avatar-settings-change", () => {
+  if (client && LIVE_STATES.has(currentState)) {
+    client.updateSession({ instructions: effectiveInstructions() });
+  }
+});
+
+document.addEventListener("avatar-settings-error", (event) => {
+  const detail = /** @type {CustomEvent<{ message?: string }>} */ (event).detail;
+  if (detail?.message) console.warn("[avatar]", detail.message);
 });
 
 // The noise gate applies live (worklet param), so tune it without a restart:
@@ -1105,6 +1387,10 @@ inputTransport.addEventListener("change", () => {
 
 restartBtn.addEventListener("click", async () => {
   if (currentState === "connecting") return; // a connect is already underway
+  if (!configLoaded) {
+    setCaption("正在读取服务配置…", "muted");
+    return;
+  }
   settings = readSettingsFromForm();
   saveSettings(settings);
   if (missingServerUrl()) { promptServerUrl(); return; } // keep settings open
@@ -1123,6 +1409,10 @@ restartBtn.addEventListener("click", async () => {
 circleBtn.addEventListener("click", async () => {
   try {
     if (currentState === "idle" || currentState === "error") {
+      if (!configLoaded) {
+        setCaption("正在读取服务配置…", "muted");
+        return;
+      }
       if (missingServerUrl()) { promptServerUrl(); return; }
       await doStart();
     }
@@ -1156,8 +1446,8 @@ async function handleStartError(err) {
     setState("error");
     setCaption(
       err.code === "join-expired"
-        ? "Your spot expired. Tap to rejoin."
-        : "That took a while. Tap to rejoin.",
+        ? "预留席位已过期，点按重新排队。"
+        : "连接等待较久，点按重新加入。",
       "error",
     );
     return;
@@ -1173,8 +1463,8 @@ micBtn.addEventListener("click", () => {
   }
   client.setMuted(micMuted);
   micBtn.classList.toggle("muted", micMuted);
-  micBtn.setAttribute("aria-label", micMuted ? "Unmute" : "Mute");
-  micBtn.title = micMuted ? "Unmute" : "Mute";
+  micBtn.setAttribute("aria-label", micMuted ? "打开麦克风" : "静音");
+  micBtn.title = micMuted ? "打开麦克风" : "静音";
 });
 
 stopBtn.addEventListener("click", async () => {
@@ -1207,7 +1497,7 @@ async function primeMicPermission() {
     for (const track of s.getTracks()) track.stop();
   } catch (err) {
     throw new Error(
-      `Microphone access denied${err instanceof Error ? `: ${err.message}` : ""}`,
+      `无法使用麦克风${err instanceof Error ? `：${err.message}` : ""}`,
     );
   }
 }
@@ -1222,7 +1512,7 @@ async function acquireMicStream() {
 /** @param {number} position Update the queued caption ("You're #N in line"). */
 function onQueuePosition(position) {
   const n = Number(position) || 0;
-  setCaption(n > 0 ? `You're #${n} in line` : "Finding you a spot…", "muted");
+  setCaption(n > 0 ? `前面还有 ${n} 人` : "正在为你安排通话…", "muted");
 }
 
 // ── "Your turn" join countdown ──────────────────────────────────────────────
@@ -1235,14 +1525,14 @@ function startJoinCountdown(sec) {
   stopJoinCountdown();
   let left = Math.max(0, Math.floor(sec));
   const paint = () => {
-    joinQueueBtn.textContent = left > 0 ? `Join now (${left}s)` : "Join now";
+    joinQueueBtn.textContent = left > 0 ? `现在加入（${left} 秒）` : "现在加入";
   };
   paint();
   joinCountdownTimer = window.setInterval(() => {
     left -= 1;
     if (left <= 0) {
       stopJoinCountdown();
-      joinQueueBtn.textContent = "Join now";
+      joinQueueBtn.textContent = "现在加入";
       return;
     }
     paint();
@@ -1263,6 +1553,8 @@ function stopJoinCountdown() {
  * @param {AudioContext | null} [audioContext]
  */
 async function doStart(audioContext = null) {
+  toolTurns.close();
+  performanceCallIds.clear();
   const transport = effectiveTransport();
   // Resolve the target before touching mic/audio so a misconfiguration (e.g.
   // direct mode with no URL) fails fast with a clear message. Over WebRTC the
@@ -1277,7 +1569,7 @@ async function doStart(audioContext = null) {
   chat.clear();
   chat.reset();
   setState("connecting");
-  setCaption("Asking for mic…", "muted");
+  setCaption("正在请求麦克风权限…", "muted");
 
   // Create + resume the AudioContext SYNCHRONOUSLY, still inside the gesture.
   // iOS Safari only starts an AudioContext from a user gesture; if we waited
@@ -1299,17 +1591,22 @@ async function doStart(audioContext = null) {
   // The webcam is started on arrival (autoStartCamera), so nothing to do here;
   // a still-pending grant just means the snapshot tool isn't ready yet.
 
+  const framelessV3 = realtimeProtocol === FRAMELESS_V3_PROTOCOL;
   const common = {
     voice: settings.voice,
-    instructions: effectiveInstructions(),
+    instructions: framelessV3
+      ? spokenFollowupInstructions()
+      : effectiveInstructions(),
     acquireMic: acquireMicStream,
-    tools: activeToolDefs(),
+    tools: framelessV3 ? [] : activeToolDefs(),
     ...(audioContext ? { audioContext } : {}),
   };
   const c = target === null
     ? new S2sRtcRealtimeClient({
         callsUrl: "api/calls",
         iceServers,
+        managed: isManagedRealtimeProvider(realtimeProvider),
+        protocol: realtimeProtocol,
         ...common,
       })
     : new S2sWsRealtimeClient({
@@ -1345,21 +1642,87 @@ async function doStart(audioContext = null) {
   c.addEventListener("transcript", (e) => {
     const d = /** @type {CustomEvent<{ role: "user" | "assistant"; text: string; partial: boolean; itemId?: string; responseId?: string }>} */ (e).detail;
     chat.onTranscript(d);
+    avatar.onTranscript(d);
+  });
+
+  c.addEventListener("response-started", (e) => {
+    const detail = /** @type {CustomEvent<{ responseId: string }>} */ (e).detail;
+    avatar.onResponseStarted(detail);
   });
 
   c.addEventListener("response-finished", (e) => {
     const detail = /** @type {CustomEvent<{ responseId: string; status: string; audible?: boolean; transcript?: string }>} */ (e).detail;
     chat.onResponseFinished(detail);
+    avatar.onResponseFinished(detail);
+    void toolTurns.finish({
+      responseId: detail.responseId,
+      status: detail.status,
+      client: c,
+    }).catch((error) => {
+      console.warn("[tool] could not finish tool turn:", error);
+    });
   });
 
   c.addEventListener("toolcall", (e) => {
-    const { name, arguments: args, callId } = /** @type {CustomEvent<{ name: string; arguments: string; callId: string }>} */ (e).detail;
-    chat.onToolCall(name);
-    // Execute the tool, then push it to the conversation once the result is in,
-    // so the toggle shows both the call input and its output together.
-    void runTool(name, args, callId).then(({ output, image }) => {
-      chat.onToolResult(name, args, output, image);
+    const {
+      name,
+      arguments: args,
+      callId,
+      responseId,
+    } = /** @type {CustomEvent<{
+     *   name: string;
+     *   arguments: string;
+     *   callId: string;
+     *   responseId: string;
+     *   itemId?: string;
+     * }>} */ (e).detail;
+    const internalPerformanceTool = name === AVATAR_PERFORMANCE_TOOL_NAME;
+    if (!internalPerformanceTool) chat.onToolCall(name);
+    const added = toolTurns.add({
+      responseId,
+      callId,
+      client: c,
+      run: async ({ signal }) => {
+        const result = await runTool(c, name, args, callId, { signal });
+        if (
+          !internalPerformanceTool &&
+          toolContextCurrent(c, signal) &&
+          typeof result.output === "string"
+        ) {
+          const prior = result.afterCommit;
+          result.afterCommit = () => {
+            prior?.();
+            chat.onToolResult(name, args, result.output, result.image);
+          };
+        }
+        return result;
+      },
     });
+    if (!added) {
+      console.warn(
+        `[tool] ignored stale or malformed call name=${name} response=${responseId} call=${callId}`,
+      );
+    }
+  });
+  c.addEventListener("interruption", (e) => {
+    const detail = /** @type {CustomEvent<{ responseId?: string }>} */ (e).detail;
+    toolTurns.interrupt(detail?.responseId || "");
+    // The matching status event follows synchronously, but clear a staged cue
+    // now so no continuation can bind in between the two events.
+    avatar.setState("user-speaking");
+  });
+  c.addEventListener("response-create-failed", (e) => {
+    const detail = /** @type {CustomEvent<{
+     *   error?: unknown;
+     *   createId?: string;
+     *   reason?: string;
+     * }>} */ (e).detail;
+    avatar.discardPerformanceCue();
+    const msg =
+      detail.error instanceof Error
+        ? detail.error.message
+        : "Realtime continuation could not be created.";
+    console.warn("[main] response.create failed:", msg);
   });
   c.addEventListener("error", (e) => {
     const detail = /** @type {CustomEvent<{ error: unknown }>} */ (e).detail;
@@ -1374,21 +1737,27 @@ async function doStart(audioContext = null) {
   });
   c.addEventListener("session", (e) => {
     const info = /** @type {CustomEvent<{ info: import("./ws/s2s-ws-client.js").WsSessionInfo }>} */ (e).detail.info;
-    console.log("[ws] session created:", info.sessionId);
+    console.log("[realtime] session created:", info.sessionId);
     // A slot was granted — we're out of the queue; drop the ticket reference so
     // teardown doesn't try to leave a line we already left.
     queuedTicketId = "";
     // A metered tier (anon / free): heartbeat so the server can extend the
     // reservation and tell us when the daily budget runs out. PRO isn't limited.
-    if (info.limited && info.sessionId) {
+    if (info.sessionId) {
       trackedSessionId = info.sessionId;
       trackedTier = info.tier || "anon";
-      startHeartbeat(info.heartbeatSec || 5);
+      if (info.limited || info.heartbeatRequired) {
+        startHeartbeat(info.heartbeatSec || 5);
+      }
     }
   });
   c.addEventListener("input-level", (e) => {
     const { rms } = /** @type {CustomEvent<{ rms: number }>} */ (e).detail;
     paintInputLevel(rms);
+  });
+  c.addEventListener("output-level", (e) => {
+    const detail = /** @type {CustomEvent<{ level: number; audible: boolean }>} */ (e).detail;
+    avatar.onOutputLevel(detail);
   });
 
   try {
@@ -1519,13 +1888,16 @@ async function teardown() {
   endTrackedSession();
   endQueueTicket();
   chat.reset({ dismiss: true });
-  if (client) {
+  toolTurns.close();
+  performanceCallIds.clear();
+  const closingClient = client;
+  client = null;
+  if (closingClient) {
     try {
-      await client.close();
+      await closingClient.close();
     } catch (err) {
       console.warn("[main] error closing client:", err);
     }
-    client = null;
   }
   if (micStream) {
     for (const track of micStream.getTracks()) track.stop();
@@ -1554,13 +1926,102 @@ function onFatalError(err) {
 }
 
 setState("idle");
+circleBtn.disabled = true;
+setCaption("正在读取服务配置…", "muted");
 chat.renderEmptyState();
 initGateArc();
 void fetchConfig();
-// Start the webcam as soon as the user lands (camera tool defaults on), and
-// react to later permission changes (re-grant after a denial re-enables it).
-void autoStartCamera();
-void watchCameraPermission();
+// The camera tool is opt-in. Preview mode exists only for deterministic visual
+// QA and never requests device permissions or opens a network conversation.
+if (PREVIEW_MODE) {
+  if (PREVIEW_CUSTOM_AVATAR) {
+    void fetch("assets/avatar/ali-natural.jpg")
+      .then((response) => {
+        if (!response.ok) throw new Error(`Preview avatar failed (${response.status})`);
+        return response.blob();
+      })
+      .then((blob) => avatar.setUploadedImage(
+        new File([blob], "preview-avatar.jpg", { type: "image/jpeg" }),
+      ))
+      .catch((error) => console.warn("[preview] custom avatar unavailable", error));
+  }
+  setState("ai-speaking");
+  if (PREVIEW_PERFORMANCE_CUE) {
+    const previewCueName = URL_PARAMS.get("previewCue") || "caring";
+    const previewCues = {
+      joyful: {
+        emotion: "joyful",
+        gesture: "nod",
+        gaze: "user",
+        delivery: "bright",
+        intensity: 0.82,
+        duration_ms: 12_000,
+      },
+      playful: {
+        emotion: "playful",
+        gesture: "tilt",
+        gaze: "away_right",
+        delivery: "playful",
+        intensity: 0.72,
+        duration_ms: 12_000,
+      },
+      concerned: {
+        emotion: "concerned",
+        gesture: "lean_in",
+        gaze: "user",
+        delivery: "reassuring",
+        intensity: 0.74,
+        duration_ms: 12_000,
+      },
+      caring: {
+        emotion: "caring",
+        gesture: "tilt",
+        gaze: "user",
+        delivery: "soft",
+        intensity: 0.72,
+        duration_ms: 12_000,
+      },
+    };
+    const cue = previewCues[previewCueName] || previewCues.caring;
+    avatar.stagePerformanceCue(cue);
+    avatar.onResponseStarted({ responseId: "preview_response" });
+    // Keep long-running visual QA deterministic; production cues are never
+    // renewed this way.
+    window.setInterval(() => avatar.applyPerformanceCue(cue), 10_000);
+  }
+  avatar.onTranscript({
+    role: "assistant",
+    text: "你今天好像有点累。要不要先慢下来，我陪你坐一会儿？",
+    partial: false,
+  });
+  document.documentElement.style.setProperty("--ai-audio-level", "0.58");
+  document.documentElement.style.setProperty("--bar0", "0.34");
+  document.documentElement.style.setProperty("--bar1", "0.72");
+  document.documentElement.style.setProperty("--bar2", "0.48");
+  document.documentElement.style.setProperty("--bar3", "0.86");
+  document.documentElement.style.setProperty("--bar4", "0.41");
+  const previewStartedAt = performance.now();
+  window.setInterval(() => {
+    const phase = (performance.now() - previewStartedAt) / 1000;
+    const level = Math.min(
+      0.92,
+      Math.max(
+        0.04,
+        0.42 +
+          0.28 * Math.sin(phase * 5.4) +
+          0.14 * Math.sin(phase * 10.9 + 0.7),
+      ),
+    );
+    avatar.onOutputLevel({ level, audible: true });
+    document.documentElement.style.setProperty(
+      "--ai-audio-level",
+      level.toFixed(3),
+    );
+  }, 50);
+} else {
+  void autoStartCamera();
+  void watchCameraPermission();
+}
 
 // Reconcile a live session if the tab is closed/hidden mid-call (no teardown).
 window.addEventListener("pagehide", () => { endTrackedSession(); endQueueTicket(); });

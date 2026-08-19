@@ -8,7 +8,7 @@
  * when a conversation is refused or cut. The time metering itself lives in
  * main.js (heartbeat loop) + the server; this module is just the surface.
  *
- * Inert unless the deploy is in LB mode (`/api/me` → `{enabled:true}`).
+ * Inert unless the deploy is metered (`/api/me` → `{enabled:true}`).
  */
 
 import { $, escHtml } from "./dom.js";
@@ -36,7 +36,7 @@ export class Account {
     /** @type {HTMLAnchorElement} */
     this._modalCta = /** @type {any} */ ($("#limit-cta"));
 
-    /** @type {{enabled:boolean, auth?:boolean, loggedIn?:boolean, username?:string, avatar?:string, tier?:string, remainingSec?:number|null, limitSec?:number|null, loginUrl?:string|null, logoutUrl?:string|null}} */
+    /** @type {{enabled:boolean, auth?:boolean, realtimeProvider?:string, loggedIn?:boolean, username?:string, avatar?:string, tier?:string, remainingSec?:number|null, limitSec?:number|null, loginUrl?:string|null, logoutUrl?:string|null}} */
     this._me = { enabled: false };
     this._popoverOpen = false;
 
@@ -90,14 +90,18 @@ export class Account {
 
     // Signed-in: avatar + handle chip that toggles a popover.
     const isPro = me.tier === "pro";
-    // Org members get unlimited usage too, but aren't PRO — don't brand them so.
-    const isUnlimited = isPro || me.tier === "org";
+    // Provider-funded modes can keep PRO/team accounts on a finite deployment
+    // allowance, so the server's explicit limit is authoritative.
+    const isUnlimited = me.limitSec == null;
+    const canUpgrade =
+      me.realtimeProvider !== "openai" && !isPro && me.tier !== "org";
     const avatar = me.avatar
       ? `<img class="account-avatar" src="${escHtml(me.avatar)}" alt="" />`
       : `<span class="account-avatar account-avatar-fallback">${escHtml((me.username || "?")[0].toUpperCase())}</span>`;
-    const remaining =
-      isUnlimited || me.remainingSec == null
-        ? "Unlimited"
+    const remaining = isUnlimited
+      ? "Unlimited"
+      : me.remainingSec == null
+        ? "Allowance unavailable"
         : `${fmt(me.remainingSec)} left today`;
     const tierLabel = isPro ? "PRO" : isUnlimited ? "Team" : "Free";
 
@@ -117,7 +121,7 @@ export class Account {
           <span class="account-tier">${tierLabel}</span>
           <span class="account-remaining">${escHtml(remaining)}</span>
         </div>
-        ${isUnlimited ? "" : `<a class="account-pop-link" href="${PRO_URL}" target="_blank" rel="noopener">Upgrade to PRO</a>`}
+        ${canUpgrade ? `<a class="account-pop-link" href="${PRO_URL}" target="_blank" rel="noopener">Upgrade to PRO</a>` : ""}
         <a class="account-pop-link account-signout" href="${escHtml(me.logoutUrl || "#")}">Sign out</a>
       </div>`;
 
@@ -152,10 +156,12 @@ export class Account {
    */
   showLimit(tier = this.tier) {
     const canSignIn = this._me.auth && this._me.loginUrl;
+    const managedOpenAI = this._me.realtimeProvider === "openai";
     this._modalTitle.textContent = "Thanks for chatting!";
     if (tier === "anon") {
-      this._modalMsg.textContent =
-        "Guest conversations run for 5 minutes. Sign in with Hugging Face to get 10 minutes a day for free, and PRO members chat with no limit at all.";
+      this._modalMsg.textContent = managedOpenAI
+        ? "You've reached this deployment's guest OpenAI Realtime allowance. Sign in to use your account allowance."
+        : "Guest conversations run for 5 minutes. Sign in with Hugging Face to get 10 minutes a day for free, and PRO members chat with no limit at all.";
       this._modalNote.textContent = "Your free minutes refresh tomorrow.";
       if (canSignIn) {
         this._modalCta.innerHTML = `${HF_MARK}<span>Sign in with Hugging Face</span>`;
@@ -164,6 +170,12 @@ export class Account {
       } else {
         this._modalCta.hidden = true;
       }
+    } else if (managedOpenAI) {
+      this._modalMsg.textContent =
+        "You've reached this deployment's OpenAI Realtime allowance for today.";
+      this._modalNote.textContent =
+        "Hugging Face PRO or team membership does not include this app's OpenAI API usage.";
+      this._modalCta.hidden = true;
     } else {
       // Signed-in, non-PRO.
       this._modalMsg.textContent =

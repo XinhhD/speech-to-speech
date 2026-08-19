@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-08-14T18:54:31+0800",
+  "generator": "scripts/refresh_codex_voice_library.py",
+  "codexVersion": "codex-cli 0.148.0-alpha.9",
+  "sampleText": "你好呀，很高兴见到你。",
+  "files": [
+    {
+      "file": "juniper.wav",
+      "sha256": "91e1b7a8b59a190325f431c9ca96c0fad0a8cd8db1937d42f0da9b95a6eb471e",
+      "sampleRate": 24000,
+      "channels": 1,
+      "durationSeconds": 1.82,
+      "voice": "juniper",
+      "sawOutputTranscript": true
+    },
+    {
+      "file": "maple.wav",
+      "sha256": "05b9465b7ca6dae9252fb802b52995335f34cb6e81b36c49740dc0926028292d",
+      "sampleRate": 24000,
+      "channels": 1,
+      "durationSeconds": 1.56,
+      "voice": "maple",
+      "sawOutputTranscript": true
+    },
+    {
+      "file": "breeze.wav",
+      "sha256": "e6a9bab8b02d8554a361e15ac7d219232738f189cee7609c7b53aa408042766f",
+      "sampleRate": 24000,
+      "channels": 1,
+      "durationSeconds": 1.32,
+      "voice": "breeze",
+      "sawOutputTranscript": true
+    },
+    {
+      "file": "vale.wav",
+      "sha256": "2b50d52a8487228668684ed634f78db7cffca5b9dc24a0c05650e88fa2074a33",
+      "sampleRate": 24000,
+      "channels": 1,
+      "durationSeconds": 2.04,
+      "voice": "vale",
+      "sawOutputTranscript": true
+    }
+  ]
+}
